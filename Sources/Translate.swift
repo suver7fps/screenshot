@@ -1,0 +1,386 @@
+// Перевод текста на снимке встроенными средствами macOS: распознавание — Vision, перевод — Translation.
+// Снимок не покидает компьютер; языковые пакеты macOS загружает сама, спросив разрешения.
+
+import Cocoa
+import NaturalLanguage
+import SwiftUI
+import Translation
+import Vision
+
+// MARK: - Распознанный абзац
+
+struct TextBlock {
+    var text: String
+    var rect: CGRect            // пиксели снимка, начало координат слева сверху
+    var lineHeight: CGFloat
+    var lines = 1
+}
+
+enum TranslateError: LocalizedError {
+    case noText, unknownLanguage, unsupported(String)
+    var errorDescription: String? {
+        switch self {
+        case .noText: return "На снимке не нашлось текста."
+        case .unknownLanguage: return "Не удалось определить язык текста."
+        case .unsupported(let l): return "macOS не умеет переводить этот язык: \(l)."
+        }
+    }
+}
+
+enum TextLayout {
+    /// Соседние строки одного абзаца склеиваются: так перевод связнее. Пункты меню и подписи остаются отдельными.
+    static func paragraphs(_ lines: [TextBlock]) -> [TextBlock] {
+        var out: [(block: TextBlock, last: CGRect)] = []
+        for l in lines.sorted(by: { $0.rect.minY < $1.rect.minY }) {
+            let i = out.lastIndex { b in
+                let h = b.block.lineHeight, gap = l.rect.minY - b.last.maxY
+                return l.lineHeight / h > 0.75 && l.lineHeight / h < 1.33
+                    && gap > -0.5 * h && gap < 0.6 * h
+                    && abs(l.rect.minX - b.block.rect.minX) < h
+                    && b.last.width > 0.75 * max(b.block.rect.width, l.rect.width)   // строка дошла до края — значит, перенос
+            }
+            if let i {
+                out[i].block.text += " " + l.text
+                out[i].block.rect = out[i].block.rect.union(l.rect)
+                out[i].block.lines += 1
+                out[i].last = l.rect
+            } else { out.append((l, l.rect)) }
+        }
+        return out.map(\.block)
+    }
+
+    static func size(_ s: String, _ font: CGFloat) -> CGSize {
+        NSAttributedString(string: s, attributes: Annotation.textAttributes(color: .black, fontSize: font))
+            .boundingRect(with: CGSize(width: 1e6, height: 1e6), options: [.usesLineFragmentOrigin, .usesFontLeading]).size
+    }
+
+    static func wrap(_ s: String, font: CGFloat, width: CGFloat) -> String {
+        var lines: [String] = [], cur = ""
+        for w in s.split(whereSeparator: \.isWhitespace) {
+            let next = cur.isEmpty ? String(w) : cur + " " + w
+            if !cur.isEmpty, size(next, font).width > width { lines.append(cur); cur = String(w) } else { cur = next }
+        }
+        return (lines + [cur]).joined(separator: "\n")
+    }
+
+    /// Элемент с переводом: занимает место исходного абзаца, шрифт уменьшается, пока текст не поместится.
+    /// room — сколько пустого фона справа: туда одиночная подпись может вырасти, не мельчая.
+    static func annotation(for b: TextBlock, text: String, colors: (bg: NSColor, fg: NSColor),
+                           room: CGFloat = 0, imageWidth: CGFloat) -> Annotation {
+        let m = (b.lineHeight * 0.12).rounded(.up)
+        let r = b.rect.insetBy(dx: -m, dy: -m)
+        let top = b.lineHeight * 0.82, minFont = top * 0.6
+        let maxWidth = r.width + (b.lines == 1 ? min(room, r.width * 0.8) : 0)
+        var font = top, wrapped = text
+        while true {
+            let pad = Annotation.pad(font, style: .plain, cover: colors.bg)
+            // одиночную подпись не переносим, а при нехватке места даём ей вырасти вправо
+            wrapped = b.lines == 1 ? text : wrap(text, font: font, width: r.width - 2 * pad)
+            let s = size(wrapped, font)
+            if (s.width + 2 * pad <= maxWidth + 1 && s.height + 2 * pad <= r.height * 1.12) || font <= minFont { break }
+            font = max(minFont, font * 0.95)
+        }
+        var a = Annotation(kind: .text, color: colors.fg, points: [r.origin], text: wrapped, fontSize: font,
+                           cover: colors.bg, coverSize: r.size)
+        let over = a.textFrame.maxX - imageWidth
+        if over > 0 { a.points[0].x = max(0, r.minX - over) }
+        return a
+    }
+}
+
+// MARK: - Выбор языков
+
+enum LanguageChoice {
+    static func code(_ s: String) -> String { String(s.prefix { $0 != "-" && $0 != "_" }) }
+
+    static func detect(_ s: String) -> String? {
+        let r = NLLanguageRecognizer()
+        r.processString(s)
+        return r.dominantLanguage?.rawValue
+    }
+
+    /// Чужой текст переводится на язык системы; если весь снимок уже на нём — на английский.
+    /// Абзацы не на исходном языке не трогаем.
+    static func plan(_ blocks: [TextBlock], home: String) -> (source: String, target: String, blocks: [TextBlock])? {
+        let worded = blocks.filter { $0.text.contains(where: \.isLetter) }
+        guard !worded.isEmpty else { return nil }
+        let whole = detect(worded.map(\.text).joined(separator: "\n"))
+        // Короткие подписи определяются ненадёжно — для них берём алфавит, а для остальных слово за распознавателем
+        func isHome(_ b: TextBlock) -> Bool {
+            if ["ru", "uk", "bg"].contains(code(home)) {
+                let letters = b.text.unicodeScalars.filter { $0.properties.isAlphabetic }
+                return letters.filter { (0x400...0x52F).contains($0.value) }.count * 2 > letters.count
+            }
+            return code((b.text.count < 20 ? whole : detect(b.text)) ?? "") == code(home)
+        }
+        let foreign = worded.filter { !isHome($0) }
+        let weight = { (bs: [TextBlock]) in bs.reduce(0) { $0 + $1.text.count } }
+        if weight(foreign) * 5 >= weight(worded), !foreign.isEmpty {
+            guard let src = detect(foreign.map(\.text).joined(separator: "\n")) else { return nil }
+            // латиница, которую распознаватель принял за язык системы, — скорее всего английский
+            return (code(src) == code(home) ? "en" : src, home, foreign)
+        }
+        return (home, code(home) == "en" ? "ru" : "en", worded.filter(isHome))
+    }
+}
+
+// MARK: - Цвета фона и текста под абзацем
+
+final class PixelSampler {
+    private let w: Int, h: Int
+    private var px: [UInt8]
+
+    init?(_ img: CGImage) {
+        w = img.width; h = img.height
+        px = [UInt8](repeating: 0, count: w * h * 4)
+        let (w, h) = (self.w, self.h)
+        let ok = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let c = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            c.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        if !ok { return nil }
+    }
+
+    /// Ширина однотонной полосы цвета bg справа от рамки (до картинки, соседнего текста или края кнопки).
+    func freeSpace(rightOf rect: CGRect, bg: NSColor) -> CGFloat {
+        let b = [bg.redComponent, bg.greenComponent, bg.blueComponent].map { Int(($0 * 255).rounded()) }
+        let start = Int(rect.maxX.rounded(.up)) + 3, y0 = max(0, Int(rect.minY)), y1 = min(h - 1, Int(rect.maxY))
+        guard start < w, y0 <= y1 else { return 0 }
+        var x = start
+        scan: while x < w {
+            for y in y0...y1 {
+                let i = (y * w + x) * 4
+                if (0..<3).contains(where: { abs(Int(px[i + $0]) - b[$0]) > 16 }) { break scan }
+            }
+            x += 1
+        }
+        return max(0, CGFloat(x - start) - rect.height * 0.4)
+    }
+
+    /// Фон — медиана по краю рамки, текст — самые непохожие на фон пиксели внутри.
+    func colors(_ rect: CGRect) -> (bg: NSColor, fg: NSColor) {
+        let r = rect.insetBy(dx: -2, dy: -2).integral.intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        guard r.width >= 2, r.height >= 2 else { return (.white, .black) }
+        let x0 = Int(r.minX), x1 = Int(r.maxX) - 1, y0 = Int(r.minY), y1 = Int(r.maxY) - 1
+        func at(_ x: Int, _ y: Int) -> [Int] { let i = (y * w + x) * 4; return [Int(px[i]), Int(px[i + 1]), Int(px[i + 2])] }
+        var edge: [[Int]] = []
+        for x in x0...x1 { edge.append(at(x, y0)); edge.append(at(x, y1)) }
+        for y in y0...y1 { edge.append(at(x0, y)); edge.append(at(x1, y)) }
+        let bg = (0..<3).map { c in edge.map { $0[c] }.sorted()[edge.count / 2] }
+        let step = max(1, Int((r.width * r.height / 20000).squareRoot()))
+        var inner: [(d: Int, c: [Int])] = []
+        for y in stride(from: y0, through: y1, by: step) {
+            for x in stride(from: x0, through: x1, by: step) {
+                let c = at(x, y)
+                inner.append((abs(c[0] - bg[0]) + abs(c[1] - bg[1]) + abs(c[2] - bg[2]), c))
+            }
+        }
+        inner.sort { $0.d > $1.d }
+        let top = inner.prefix(max(1, inner.count / 25))
+        let fg = (0..<3).map { c in top.reduce(0) { $0 + $1.c[c] } / top.count }
+        func color(_ v: [Int]) -> NSColor {
+            NSColor(srgbRed: CGFloat(v[0]) / 255, green: CGFloat(v[1]) / 255, blue: CGFloat(v[2]) / 255, alpha: 1)
+        }
+        let contrast = zip(fg, bg).reduce(0) { $0 + abs($1.0 - $1.1) }
+        return (color(bg), contrast < 120 ? contrastColor(for: color(bg)) : color(fg))
+    }
+}
+
+// MARK: - Распознавание
+
+func recognizeText(_ image: CGImage) throws -> [TextBlock] {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = true
+    req.automaticallyDetectsLanguage = true
+    try VNImageRequestHandler(cgImage: image).perform([req])
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    return (req.results ?? []).compactMap { o in
+        guard let c = o.topCandidates(1).first, c.confidence >= 0.3 else { return nil }
+        let b = o.boundingBox
+        let r = CGRect(x: b.minX * w, y: (1 - b.maxY) * h, width: b.width * w, height: b.height * h)
+        return TextBlock(text: c.string, rect: r, lineHeight: r.height)
+    }
+}
+
+/// После установки или обновления macOS около минуты готовит модель распознавания под нейропроцессор.
+/// Запускаем это заранее, при открытии первого редактора, чтобы «Перевести» срабатывала быстро.
+let warmUpRecognition: Void = {
+    DispatchQueue.global(qos: .utility).async {
+        let c = CGContext(data: nil, width: 300, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.setFillColor(CGColor(gray: 1, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: 300, height: 80))
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+        ("Hello" as NSString).draw(at: NSPoint(x: 20, y: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 32)])
+        if let img = c.makeImage() { _ = try? recognizeText(img) }
+    }
+}()
+
+// MARK: - Перевод
+
+final class ImageTranslator {
+    typealias Done = (Result<[Annotation], Error>) -> Void
+    private let image: CGImage
+    private var host: NSView?
+    private var done: Done?
+    private(set) var isRecognizing = true
+
+    init(image: CGImage) { self.image = image }
+
+    static func build(_ blocks: [TextBlock], _ texts: [String], image: CGImage) -> [Annotation] {
+        let px = PixelSampler(image)
+        return zip(blocks, texts).map { b, t in
+            let colors = px?.colors(b.rect) ?? (.white, .black)
+            return TextLayout.annotation(for: b, text: t, colors: colors, room: px?.freeSpace(rightOf: b.rect, bg: colors.0) ?? 0,
+                                         imageWidth: CGFloat(image.width))
+        }
+    }
+
+    @available(macOS 15, *)
+    func run(in window: NSWindow, done: @escaping Done) {
+        self.done = done
+        let image = self.image
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let blocks = Result { TextLayout.paragraphs(try recognizeText(image)) }
+            DispatchQueue.main.async { self?.translate(blocks, in: window) }
+        }
+    }
+
+    @available(macOS 15, *)
+    private func translate(_ recognized: Result<[TextBlock], Error>, in window: NSWindow) {
+        isRecognizing = false
+        guard done != nil else { return }
+        let blocks: [TextBlock]
+        switch recognized {
+        case .failure(let e): finish(.failure(e)); return
+        case .success(let b): blocks = b
+        }
+        guard blocks.contains(where: { $0.text.contains(where: \.isLetter) }) else { finish(.failure(TranslateError.noText)); return }
+        let home = LanguageChoice.code(Locale.preferredLanguages.first ?? "ru")
+        guard let plan = LanguageChoice.plan(blocks, home: home) else { finish(.failure(TranslateError.unknownLanguage)); return }
+        let source = Locale.Language(identifier: plan.source), target = Locale.Language(identifier: plan.target)
+
+        Task { @MainActor [weak self] in
+            let status = await LanguageAvailability().status(from: source, to: target)
+            guard let self, self.done != nil else { return }
+            if status == .unsupported {
+                let name = Locale(identifier: "ru").localizedString(forIdentifier: plan.source) ?? plan.source
+                self.finish(.failure(TranslateError.unsupported(name))); return
+            }
+            // Сессию с запросом на загрузку языков система выдаёт только через SwiftUI — держим невидимый вид в окне
+            let view = TranslationRunner(source: source, target: target) { [weak self] session in
+                do {
+                    try await session.prepareTranslation()
+                    let requests = plan.blocks.enumerated().map {
+                        TranslationSession.Request(sourceText: $0.element.text, clientIdentifier: String($0.offset))
+                    }
+                    var texts = plan.blocks.map(\.text)
+                    for r in try await session.translations(from: requests) {
+                        if let i = r.clientIdentifier.flatMap(Int.init) { texts[i] = r.targetText }
+                    }
+                    let result = texts
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.finish(.success(ImageTranslator.build(plan.blocks, result, image: self.image)))
+                    }
+                } catch {
+                    await MainActor.run { self?.finish(.failure(error)) }
+                }
+            }
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: window.contentView!.bounds.midX, y: window.contentView!.bounds.midY, width: 1, height: 1)
+            window.contentView!.addSubview(host)
+            self.host = host
+        }
+    }
+
+    private func finish(_ r: Result<[Annotation], Error>) {
+        guard let d = done else { return }
+        done = nil
+        host?.removeFromSuperview(); host = nil
+        d(r)
+    }
+
+    func cancel() { finish(.failure(CancellationError())) }
+}
+
+@available(macOS 15, *)
+private struct TranslationRunner: View {
+    let source: Locale.Language, target: Locale.Language
+    let action: (TranslationSession) async -> Void
+    var body: some View {
+        Color.clear.translationTask(source: source, target: target) { session in await action(session) }
+    }
+}
+
+// MARK: - Проверка без языковых пакетов: Screenshot --translatetest out.png
+
+/// Рисует картинку с текстом, распознаёт её по-настоящему и подставляет заготовленные переводы.
+func translateTest(_ out: String) -> Never {
+    _ = NSApplication.shared
+    var failures = 0
+    func check(_ ok: Bool, _ name: String) { print((ok ? "OK   " : "FAIL ") + name); if !ok { failures += 1 } }
+    let W = 1200, H = 700
+    let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.translateBy(x: 0, y: CGFloat(H)); ctx.scaleBy(x: 1, y: -1)
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+    NSColor.white.setFill(); NSRect(x: 0, y: 0, width: W, height: H).fill()
+    let dark = NSColor(srgbRed: 0.12, green: 0.14, blue: 0.2, alpha: 1)
+    dark.setFill(); NSRect(x: 0, y: 0, width: W, height: 110).fill()
+    func put(_ s: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat, _ c: NSColor) {
+        (s as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: c])
+    }
+    put("Project settings", 40, 28, 44, .white)
+    let para = ["The quick update changes how your files are stored on this",
+                "computer. Existing documents stay in place, and you can",
+                "return to the previous version at any time."]
+    for (i, l) in para.enumerated() { put(l, 40, 170 + CGFloat(i) * 40, 30, .black) }
+    put("Cancel", 40, 420, 30, .systemBlue)
+    put("Save changes", 40, 520, 30, .systemRed)
+    put("Уже по-русски", 700, 520, 30, .black)
+    let img = ctx.makeImage()!
+
+    let blocks = TextLayout.paragraphs((try? recognizeText(img)) ?? [])
+    for b in blocks { print("     [\(b.lines)] \(b.text)") }
+    check(blocks.contains { $0.lines == 3 && $0.text.hasPrefix("The quick") }, "строки абзаца склеиваются")
+    check(blocks.contains { $0.text == "Cancel" } && blocks.contains { $0.text == "Save changes" }, "отдельные подписи не склеиваются")
+    let plan = LanguageChoice.plan(blocks, home: "ru")
+    check(plan?.source == "en" && plan?.target == "ru", "английский текст переводится на русский")
+    check(plan?.blocks.contains { $0.text.contains("русски") } == false, "русский текст на снимке не трогается")
+    func block(_ s: String) -> TextBlock { TextBlock(text: s, rect: CGRect(x: 0, y: 0, width: 100, height: 20), lineHeight: 20) }
+    let ru = LanguageChoice.plan([block("Настройки проекта и файлов"), block("Отмена")], home: "ru")
+    check(ru?.source == "ru" && ru?.target == "en" && ru?.blocks.count == 2, "русский снимок переводится на английский")
+    check(LanguageChoice.plan([block("123 — 45%")], home: "ru") == nil, "одни цифры не переводятся")
+
+    let dict = ["Project": "Настройки проекта", "The": "Быстрое обновление меняет способ хранения ваших файлов на этом компьютере. Существующие документы остаются на месте, и вы можете в любой момент вернуться к предыдущей версии.",
+                "Cancel": "Отменить", "Save": "Сохранить изменения"]
+    let used = plan?.blocks ?? []
+    let items = ImageTranslator.build(used, used.map { b in dict.first { b.text.hasPrefix($0.key) }?.value ?? b.text }, image: img)
+    if let head = items.first(where: { $0.text.hasPrefix("Настройки") }) {
+        let bg = head.cover!.usingColorSpace(.sRGB)!, fg = head.color.usingColorSpace(.sRGB)!
+        check(bg.redComponent < 0.25 && fg.redComponent > 0.8, "цвета фона и текста взяты со снимка")
+    } else { check(false, "заголовок переведён") }
+    check(zip(used, items).allSatisfy { $1.textFrame.insetBy(dx: -1, dy: -1).contains($0.rect) }, "перевод закрывает исходный текст")
+    check(items.first { $0.text.hasPrefix("Сохранить") }.map { $0.fontSize > 24 } == true, "подпись растёт вправо, а не мельчает")
+    check(items.allSatisfy { $0.textFrame.maxX <= CGFloat(W) }, "перевод не выходит за край снимка")
+
+    let c = CanvasView(cgImage: img, scale: 2)
+    c.addForTest(Annotation(kind: .arrow, color: .red, width: 8, points: [CGPoint(x: 900, y: 600), CGPoint(x: 900, y: 400)]))
+    c.setTranslations(items)
+    check(c.annotations.count == items.count + 1 && c.annotations.last?.kind == .arrow, "перевод ложится под рисунки")
+    c.setTranslations(items)
+    check(c.annotations.count == items.count + 1, "повторный перевод заменяет прежний")
+    if let cg = c.renderCGImage() {
+        try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    }
+    c.undo(); c.undo()
+    check(c.annotations.count == 1, "перевод отменяется одним шагом")
+    c.setTranslations(items); c.selectForTest(0); c.tool = .textDark
+    check(c.annotations[0].cover == nil && c.annotations[0].textStyle == .dark, "иконка подложки меняет вид перевода")
+    print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+    exit(failures == 0 ? 0 : 1)
+}

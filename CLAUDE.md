@@ -10,6 +10,7 @@ macOS screenshot tool with an annotation editor. It is a menu-bar app (Russian U
 ./build.sh                                                        # builds Screenshot.app (swiftc, no Xcode project)
 ./Screenshot.app/Contents/MacOS/Screenshot --logictest            # interaction tests; prints OK/FAIL lines, ends with ALL PASSED
 ./Screenshot.app/Contents/MacOS/Screenshot --selftest out.png     # renders sample annotations to a PNG
+./Screenshot.app/Contents/MacOS/Screenshot --translatetest out.png # translation: real OCR, canned translations; renders the result
 DEMO=1 ./Screenshot.app/Contents/MacOS/Screenshot --ui-snapshot out.png [dark]   # renders the editor window (DEMO=1 adds sample elements + selection)
 ```
 
@@ -24,7 +25,7 @@ DEMO=1 ./Screenshot.app/Contents/MacOS/Screenshot --ui-snapshot out.png [dark]  
 
 ## Architecture
 
-Everything is one file, `Sources/main.swift`, compiled in Swift 5 language mode with AppKit and no dependencies. The sections are marked with `// MARK:` and appear in this order:
+The app is `Sources/main.swift` plus `Sources/Translate.swift` (see below), compiled together in Swift 5 language mode with system frameworks only. The sections of `main.swift` are marked with `// MARK:` and appear in this order:
 
 - **Model**
   - `Tool` is the toolbar button. It maps to `Kind`, the stored element type, plus `TextStyle` for the three text tools.
@@ -59,6 +60,16 @@ Everything is one file, `Sources/main.swift`, compiled in Swift 5 language mode 
 - **Activation policy:** the app is `LSUIElement`/`.accessory` and switches to `.regular` only while an editor is open.
 - **Login items:** a login-item launch, detected via `keyAELaunchedAsLogInItem`, does not trigger a capture.
 - **Entry point:** the `CommandLine.arguments` dispatch at the bottom of the file selects the test modes before `NSApplication.run()`.
+
+### Translation (`Sources/Translate.swift`, macOS only)
+
+«Перевести» (⌘T) runs Vision OCR → `TextLayout.paragraphs` → `LanguageChoice.plan` → the system Translation framework, all on device. `CanvasView.setTranslations` inserts the results as text annotations below the user's drawings, in one undo step.
+
+- Translated annotations have `cover` (opaque background sampled by `PixelSampler`) and `coverSize` (minimum frame, so the original text stays hidden). `cover != nil` is what marks an annotation as a translation; picking a text-style icon clears it.
+- Direction: foreign text goes to the system language. If the capture is already in that language, it goes to English.
+- The session must come from SwiftUI's `translationTask` (a 1×1 hosting view in the editor window), because only that kind can show the system's language-download prompt.
+- Accurate OCR compiles a Neural Engine model the first time, which can take a minute or more with no output. Don't kill it, or it starts over. `warmUpRecognition` does this when the first editor opens.
+- `--translatetest` does not call the Translation framework, since that needs downloaded languages.
 
 `build.sh` writes the Info.plist inline (bundle id `local.screenshot.editor`) and copies `Icon/AppIcon.icns`. The `Icon/*.swift` files are standalone scripts that render icon PNGs; run them with `swift Icon/<file>.swift <out-dir>`. The other PNGs in `Icon/` are design option sheets and are not used by the build.
 

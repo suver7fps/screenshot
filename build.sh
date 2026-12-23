@@ -8,7 +8,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/Screenshot" Sources/main.swift
+swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/Screenshot" Sources/*.swift
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

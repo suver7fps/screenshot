@@ -219,6 +219,15 @@ struct Annotation {
     var text = ""
     var fontSize: CGFloat = 0
     var textStyle: TextStyle = .plain
+    /// Перевод: непрозрачная подложка под цвет фона, закрывающая исходный текст (размер — не меньше coverSize).
+    var cover: NSColor?
+    var coverSize: CGSize = .zero
+
+    var fill: NSColor? { cover ?? textStyle.fill }
+    var pad: CGFloat { Annotation.pad(fontSize, style: textStyle, cover: cover) }
+    static func pad(_ fontSize: CGFloat, style: TextStyle, cover: NSColor?) -> CGFloat {
+        cover != nil ? (fontSize * 0.12).rounded() : (style.fill != nil ? padding(fontSize) : 0)
+    }
 
     static func font(_ size: CGFloat) -> NSFont { .systemFont(ofSize: size, weight: .semibold) }
     static func padding(_ fontSize: CGFloat) -> CGFloat { (fontSize * 0.35).rounded() }
@@ -274,9 +283,8 @@ struct Annotation {
             let size = attr.boundingRect(with: CGSize(width: 1e6, height: 1e6),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading]).size
             let o = points[0]
-            if let fill = textStyle.fill {
-                let pad = Annotation.padding(fontSize)
-                let bg = CGRect(x: o.x, y: o.y, width: ceil(size.width) + 2 * pad, height: ceil(size.height) + 2 * pad)
+            if let fill {
+                let bg = textFrame
                 fill.setFill()
                 NSBezierPath(roundedRect: bg, xRadius: pad, yRadius: pad).fill()
                 attr.draw(with: CGRect(x: o.x + pad, y: o.y + pad, width: ceil(size.width) + 1, height: ceil(size.height)),
@@ -379,10 +387,9 @@ extension Annotation {
                                       attributes: Annotation.textAttributes(color: color, fontSize: fontSize))
         let size = attr.boundingRect(with: CGSize(width: 1e6, height: 1e6),
                                      options: [.usesLineFragmentOrigin, .usesFontLeading]).size
-        let background = textStyle.fill != nil
-        let pad = background ? Annotation.padding(fontSize) : 0
         return CGRect(x: points[0].x, y: points[0].y,
-                      width: ceil(size.width) + 2 * pad + (background ? 0 : 1), height: ceil(size.height) + 2 * pad)
+                      width: max(coverSize.width, ceil(size.width) + 2 * pad + (fill != nil ? 0 : 1)),
+                      height: max(coverSize.height, ceil(size.height) + 2 * pad))
     }
 
     /// Рамка всего элемента — для пунктирного выделения.
@@ -455,6 +462,8 @@ extension Annotation {
         let k = max(abs(p.x - fixed.x) / max(f0.width, 1), abs(p.y - fixed.y) / max(f0.height, 1))
         var a = orig
         a.fontSize = max(minFont, orig.fontSize * k)
+        let kf = a.fontSize / orig.fontSize
+        a.coverSize = CGSize(width: orig.coverSize.width * kf, height: orig.coverSize.height * kf)
         let f = a.textFrame
         let x = (h == 0 || h == 3) ? fixed.x - f.width : fixed.x
         let y = (h == 0 || h == 1) ? fixed.y - f.height : fixed.y
@@ -523,11 +532,18 @@ final class CanvasView: NSView, NSTextViewDelegate {
         didSet {
             if tool.isText, isEditingText {
                 textStyle = tool.textStyle
+                textCover = nil; textCoverSize = .zero
                 restyleText()
                 return
             }
             commitText()
-            if tool.isText { applyToSelected { if $0.kind == .text { $0.textStyle = self.tool.textStyle } } }
+            if tool.isText {
+                applyToSelected {
+                    guard $0.kind == .text else { return }
+                    $0.textStyle = self.tool.textStyle
+                    $0.cover = nil; $0.coverSize = .zero
+                }
+            }
         }
     }
     /// Значение ползунка размера.
@@ -574,6 +590,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     private var textView: NSTextView?
     private var textOrigin: CGPoint = .zero
     private var textStyle: TextStyle = .plain
+    private var textCover: NSColor?         // непрозрачная подложка правимого перевода
+    private var textCoverSize: CGSize = .zero
     private var textColor: NSColor = palette[0].color
     private var textFontSize: CGFloat = 0
     private var editingIndex: Int?          // индекс правимого существующего текста
@@ -949,6 +967,16 @@ final class CanvasView: NSView, NSTextViewDelegate {
         needsDisplay = true
     }
 
+    /// Перевод: одним шагом отмены кладёт переводы поверх исходного текста (под рисунки пользователя),
+    /// заменяя прежний перевод, если он был.
+    func setTranslations(_ items: [Annotation]) {
+        commitText()
+        pushUndo()
+        annotations = items + annotations.filter { $0.cover == nil }
+        selected = nil
+        needsDisplay = true
+    }
+
     func undo() {
         if isEditingText { cancelText(); return }
         guard let prev = undoStack.popLast() else { NSSound.beep(); return }
@@ -973,6 +1001,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
         editingIndex = nil
         textOrigin = p
         textStyle = style
+        textCover = nil; textCoverSize = .zero
         textColor = nextColor
         textFontSize = fontSize
         openTextView("")
@@ -984,6 +1013,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
         editingIndex = i
         textOrigin = a.points[0]
         textStyle = a.textStyle
+        textCover = a.cover; textCoverSize = a.coverSize
         textColor = a.color
         textFontSize = a.fontSize
         openTextView(a.text)
@@ -1019,14 +1049,15 @@ final class CanvasView: NSView, NSTextViewDelegate {
         let s = viewScale
         let font = Annotation.font(textFontSize * s)
         let fg = textColor
-        let hasFill = textStyle.fill != nil
+        let fill = textCover ?? textStyle.fill
+        let hasFill = fill != nil
         tv.font = font
         tv.textColor = fg
         tv.insertionPointColor = fg
         tv.typingAttributes = [.font: font, .foregroundColor: fg]
         tv.drawsBackground = hasFill
-        tv.backgroundColor = textStyle.fill ?? .clear
-        let pad = hasFill ? Annotation.padding(textFontSize) * s : 0
+        tv.backgroundColor = fill ?? .clear
+        let pad = Annotation.pad(textFontSize, style: textStyle, cover: textCover) * s
         tv.textContainerInset = NSSize(width: pad, height: pad)
         tv.layer?.cornerRadius = pad
         tv.layer?.borderWidth = hasFill ? 0 : 1
@@ -1042,8 +1073,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
         let lineH = lm.defaultLineHeight(for: font)
         let o = toView(textOrigin)
         tv.frame = NSRect(x: o.x, y: o.y,
-                          width: max(used.width, font.pointSize * 0.6) + 2 * inset.width + 2,
-                          height: max(used.height, lineH) + 2 * inset.height)
+                          width: max(textCoverSize.width * viewScale, max(used.width, font.pointSize * 0.6) + 2 * inset.width + 2),
+                          height: max(textCoverSize.height * viewScale, max(used.height, lineH) + 2 * inset.height))
     }
 
     func textDidChange(_ notification: Notification) { resizeTextView() }
@@ -1061,7 +1092,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
         if window?.firstResponder == nil || window?.firstResponder === tv { window?.makeFirstResponder(self) }
         let empty = str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let new = Annotation(kind: .text, color: textColor, points: [textOrigin],
-                             text: str, fontSize: textFontSize, textStyle: textStyle)
+                             text: str, fontSize: textFontSize, textStyle: textStyle,
+                             cover: textCover, coverSize: textCoverSize)
         if let i = editingIndex, i < annotations.count {
             if empty {
                 pushUndo(); annotations.remove(at: i); selected = nil
@@ -1302,7 +1334,7 @@ final class EditorController: NSObject, NSWindowDelegate {
         return b
     }
 
-    private var saveButton: NSButton!
+    private var translateButton: HoverButton!
 
     private func buildUI() {
         let tools = choiceGroup(Tool.allCases.map { toolImage($0) }, tips: Tool.allCases.map(\.title),
@@ -1369,8 +1401,11 @@ final class EditorController: NSObject, NSWindowDelegate {
         let save = button("Сохранить", "square.and.arrow.down", "Сохранить PNG в Загрузки/Screenshots и закрыть (⌘S)") {
             [weak self] in self?.saveImage(nil)
         }
-        saveButton = save
-        let bottom = NSStackView(views: [undo, redo, spacer, copy, save])
+        let translate = button("Перевести", "translate", "Перевести текст на снимке (⌘T). Повторно — перевести заново, ⌘Z — вернуть как было") {
+            [weak self] in self?.translateImage(nil)
+        }
+        translateButton = translate
+        let bottom = NSStackView(views: [undo, redo, spacer, translate, copy, save])
         bottom.orientation = .horizontal
         bottom.spacing = 6
 
@@ -1441,7 +1476,43 @@ final class EditorController: NSObject, NSWindowDelegate {
         window.close()   // сохранили — окно больше не нужно (при ошибке окно остаётся открытым)
     }
 
-    func windowWillClose(_ notification: Notification) { onClose?() }
+    private var translator: ImageTranslator?
+
+    /// Распознаёт текст снимка и кладёт поверх него перевод обычными текстовыми элементами.
+    @objc func translateImage(_ sender: Any?) {
+        guard translator == nil else { return }
+        guard #available(macOS 15, *) else {
+            showTranslateMessage("Перевод доступен в macOS 15 и новее", nil); return
+        }
+        let t = ImageTranslator(image: canvas.cgImage)
+        translator = t
+        translateButton.title = " Перевожу…"
+        translateButton.isEnabled = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak t] in
+            guard let self, let t, self.translator === t, t.isRecognizing else { return }
+            self.translateButton.title = " Готовлю распознавание, около минуты…"
+        }
+        t.run(in: window) { [weak self] result in
+            guard let self else { return }
+            self.translator = nil
+            self.translateButton.title = " Перевести"
+            self.translateButton.isEnabled = true
+            guard self.window.isVisible else { return }
+            switch result {
+            case .success(let items): self.canvas.setTranslations(items)
+            case .failure(let e): if !(e is CancellationError) { self.showTranslateMessage("Не удалось перевести", e.localizedDescription) }
+            }
+        }
+    }
+
+    private func showTranslateMessage(_ title: String, _ text: String?) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text ?? ""
+        a.beginSheetModal(for: window)
+    }
+
+    func windowWillClose(_ notification: Notification) { translator?.cancel(); onClose?() }
 }
 
 // MARK: - Выделение области
@@ -1635,6 +1706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let redo = NSMenuItem(title: "Повторить", action: #selector(EditorController.redoAnnotation(_:)), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
+        editMenu.addItem(NSMenuItem(title: "Перевести текст", action: #selector(EditorController.translateImage(_:)), keyEquivalent: "t"))
         editMenu.addItem(.separator())
         editMenu.addItem(NSMenuItem(title: "Вырезать", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
         editMenu.addItem(NSMenuItem(title: "Копировать", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
@@ -1737,6 +1809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         editors.append(ed)
         ed.show()
+        _ = warmUpRecognition
     }
 }
 
@@ -1972,6 +2045,7 @@ func logicTest() {
 }
 
 let args = CommandLine.arguments
+if args.count > 2, args[1] == "--translatetest" { translateTest(args[2]) }
 if args.count > 1, args[1] == "--logictest" { logicTest() }
 if args.count > 2, args[1] == "--ui-snapshot" {
     uiSnapshot(args[2], dark: args.count > 3 && args[3] == "dark")
