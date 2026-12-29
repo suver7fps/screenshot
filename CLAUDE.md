@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-macOS screenshot tool with an annotation editor. It is a menu-bar app (Russian UI). Press ⌘⇧4, select an area, and the editor opens in a centered window. The editor has brush, marker, three arrow kinds, line, rect, ellipse and three text styles. Elements can be selected, moved, resized and recolored. «Копировать» and «Сохранить» close the window. Saves go to `~/Downloads/Screenshots`.
+macOS screenshot tool with an annotation editor. It is a menu-bar app (Russian UI). Press ⌘⇧4, select an area, and the editor opens in a centered window. The editor has brush, marker, three arrow kinds, line, rect, ellipse, blur and three text styles. Elements can be selected, moved, resized and recolored. «Копировать» and «Сохранить» close the window. Saves go to `~/Downloads/Screenshots`.
 
 ## Commands
 
@@ -11,7 +11,7 @@ macOS screenshot tool with an annotation editor. It is a menu-bar app (Russian U
 ./Screenshot.app/Contents/MacOS/Screenshot --logictest            # interaction tests; prints OK/FAIL lines, ends with ALL PASSED
 ./Screenshot.app/Contents/MacOS/Screenshot --selftest out.png     # renders sample annotations to a PNG
 ./Screenshot.app/Contents/MacOS/Screenshot --translatetest out.png # translation: real OCR, canned translations; renders the result
-DEMO=1 ./Screenshot.app/Contents/MacOS/Screenshot --ui-snapshot out.png [dark]   # renders the editor window (DEMO=1 adds sample elements + selection, DEMO=crop also opens the crop frame, DEMO=text renders the recognized-text popover instead)
+DEMO=1 ./Screenshot.app/Contents/MacOS/Screenshot --ui-snapshot out.png [dark]   # renders the editor window (DEMO=1 adds sample elements + selection, DEMO=crop also opens the crop frame, DEMO=blur adds text lines and a blur over them)
 ```
 
 - **Tests:** there is no test framework and no way to run a single test. `--logictest` is one function, `logicTest()` at the end of `main.swift`. It synthesizes `NSEvent`s on a real `CanvasView` and runs sequentially, and later checks depend on the state left by earlier ones. Add new checks inside it with `check(cond, "name")`; filter output with `| grep -v '^OK'`.
@@ -37,7 +37,7 @@ The app is `Sources/main.swift` plus `Sources/Translate.swift` (see below), comp
   - **Coordinates:** all geometry is in *image pixel* coordinates, never view points.
   - **Points per kind:**
     - pen/marker: the polyline;
-    - line/arrows and rect/ellipse: two points;
+    - line/arrows and rect/ellipse/blur: two points;
     - text: one origin.
   - **Helpers:** an extension adds `bounds`, `handles`, `hitTest`, `offset` and `moveHandle`.
   - **Resizing from `dragOrigin`:** `scaledText` and `scaledStroke` scale from the element's state when the drag started, keeping the opposite corner fixed.
@@ -48,6 +48,7 @@ The app is `Sources/main.swift` plus `Sources/Translate.swift` (see below), comp
     - **Drags:** snapshot once per gesture via `snapshotOnce()`.
     - **Slider and color changes on a selected element:** coalesced into one undo step through `applyToSelected(coalesce:)` and `coalesceStamp`.
   - **Crop (Mac only, the user decided not to port it to Windows):** «Обрезать» (⌘K) sets `cropRect`; while it is non-nil, mouse and keys go to the crop code instead of the elements. `applyCrop()` cuts `cgImage`, shifts the annotations by the crop origin and drops those entirely outside. Picking a tool, translating, copying and saving apply an open frame; Esc and ⌘Z only close it. `onImageChange` updates the window title and cancels a running translation.
+  - **Blur (Mac only):** `Annotation.draw()` does nothing for `.blur`; `CanvasView.drawBlur` renders the image plus every element below it, blurs that and caches the patch (`blurCache`, keyed by z-index and compared with everything it depends on). `width` is the blur radius, `color` is unused. With the blur tool the whole area is grabbable; with other tools only its edge, so that you can draw on top.
   - **Text editing:** an `NSTextView` overlay that `commitText()` turns into an annotation.
   - **Rendering:** `drawContent()` is shared by on-screen drawing and export. `renderCGImage()` draws into a full-resolution `CGContext` and skips `drawSelection()`, so selection UI never reaches the output. The logic test asserts this.
   - **Test hooks:** `addForTest`, `selectForTest`, `selectedForTest`.
@@ -69,11 +70,13 @@ The app is `Sources/main.swift` plus `Sources/Translate.swift` (see below), comp
 
 ### Translation (`Sources/Translate.swift`; the Windows port has its own, see below)
 
-«Перевести» (⌘T) runs Vision OCR → `TextLayout.paragraphs` → `LanguageChoice.plan` → the system Translation framework, all on device. `CanvasView.setTranslations` inserts the results as text annotations below the user's drawings, in one undo step.
+«Перевести» (⌘T) runs Vision OCR → `TextLayout.paragraphs` → `LanguageChoice.plan` → the system Translation framework, all on device. `CanvasView.setRecognized` inserts the results as text annotations below the user's drawings, in one undo step.
 
-- Translated annotations have `cover` (opaque background sampled by `PixelSampler`) and `coverSize` (minimum frame, so the original text stays hidden). `cover != nil` is what marks an annotation as a translation; picking a text-style icon clears it.
+- Translated annotations have `cover` (opaque background sampled by `PixelSampler`) and `coverSize` (minimum frame, so the original text stays hidden). `cover != nil` is what marks an annotation as a translation or recognized text, and `coverSource` says which; picking a text-style icon clears `cover`.
 - Direction: only English is translated, to the system language (to Russian if the system is English). Other languages are recognized but left alone; the Windows port still auto-detects any language.
-- «Текст» (⌘⇧T, Mac only) shares the OCR: `recognizeText(languages: russianText)` → `TextLayout.plainText` (paragraphs joined, table rows tab-separated) → pasteboard + `TextResultController` popover. `EditorController.textJob` discards results of an image that was cropped or closed meanwhile. The popover takes key focus so that ⌘C goes to its text; with the editor focused, ⌘C copies the shot and closes the window.
+- «Текст» (⌘⇧T, Mac only) works the same way without translating: `recognizeText(languages: russianText)` → `TextLayout.russian` (paragraphs with at least one Russian word) → `ImageTranslator.build` without texts → `setRecognized`. The original line breaks are kept and the font size comes from the width of the lines (`TextLayout.original`). Pressing a button again replaces its own elements, and elements of the other button only where they overlap. `EditorController.textJob` discards results of an image that was cropped or closed meanwhile.
+- No alerts from either button (the user asked for this): nothing found means nothing happens; a real error shows as «Не удалось» on the button for 4 s, with the reason in its tooltip (`showFailure`).
+- OCR runs on the original image, so lines touching a blur are dropped (`TextLayout.visible`, `CanvasView.blurAreas`); otherwise the hidden text would reappear as an element.
 - The session must come from SwiftUI's `translationTask` (a 1×1 hosting view in the editor window), because only that kind can show the system's language-download prompt.
 - Accurate OCR compiles a Neural Engine model the first time, which can take a minute or more with no output. Don't kill it, or it starts over. `warmUpRecognition` does this when the first editor opens.
 - `--translatetest` does not call the Translation framework, since that needs downloaded languages.

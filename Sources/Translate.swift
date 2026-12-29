@@ -14,14 +14,16 @@ struct TextBlock {
     var rect: CGRect            // пиксели снимка, начало координат слева сверху
     var lineHeight: CGFloat
     var lines = 1
+    /// Строки абзаца как на снимке и их общая ширина (nil — строка одна).
+    var original: String?
+    var textWidth: CGFloat?
 }
 
 enum TranslateError: LocalizedError {
-    case noText, noEnglish, unsupported(String)
+    case needsNewerSystem, unsupported(String)
     var errorDescription: String? {
         switch self {
-        case .noText: return "На снимке не нашлось текста."
-        case .noEnglish: return "На снимке не нашлось английского текста. Программа переводит только с английского."
+        case .needsNewerSystem: return "Перевод доступен в macOS 15 и новее."
         case .unsupported(let l): return "macOS не умеет переводить с английского на этот язык: \(l)."
         }
     }
@@ -41,6 +43,8 @@ enum TextLayout {
                     && !(l.text.first?.isLowercase != true && words(l.text) <= 3 && words(b.block.text) <= 3)   // пункты списка, ячейки таблицы
             }
             if let i {
+                out[i].block.original = (out[i].block.original ?? out[i].block.text) + "\n" + l.text
+                out[i].block.textWidth = (out[i].block.textWidth ?? out[i].last.width) + l.rect.width
                 out[i].block.text = join(out[i].block.text, l.text)
                 out[i].block.rect = out[i].block.rect.union(l.rect)
                 out[i].block.lines += 1
@@ -57,26 +61,20 @@ enum TextLayout {
         a.hasSuffix("-") && a.dropLast().last?.isLetter == true && b.first?.isLowercase == true ? a + b : a + " " + b
     }
 
-    /// Весь текст снимка для копирования: абзацы сверху вниз, а то, что стоит в одной строке (таблица, меню), — через табуляцию.
-    static func plainText(_ lines: [TextBlock]) -> String {
-        var rows: [[TextBlock]] = []
-        for b in paragraphs(lines).sorted(by: { $0.rect.minY < $1.rect.minY }) {
-            if b.lines == 1, let i = rows.lastIndex(where: { row in
-                row[0].lines == 1 && abs(row[0].rect.midY - b.rect.midY) < 0.5 * min(row[0].lineHeight, b.lineHeight)
-            }) { rows[i].append(b) } else { rows.append([b]) }
+    /// Строки, которые пользователь размыл, в работу не берём: иначе скрытый текст вылез бы из-под размытия.
+    static func visible(_ lines: [TextBlock], hidden: [CGRect]) -> [TextBlock] {
+        lines.filter { l in !hidden.contains { $0.intersects(l.rect.insetBy(dx: 0, dy: l.lineHeight * 0.15)) } }
+    }
+
+    /// Абзацы, где есть хотя бы одно русское слово; английские подписи и голые цифры остаются как на снимке.
+    static func russian(_ lines: [TextBlock]) -> [TextBlock] {
+        paragraphs(lines).filter { $0.text.range(of: "[А-Яа-яЁё]{2,}", options: .regularExpression) != nil }.map {
+            func fix(_ s: String) -> String { s.replacingOccurrences(of: "Nº", with: "№").replacingOccurrences(of: "N°", with: "№") }
+            var b = $0
+            b.text = fix(b.text)
+            b.original = b.original.map(fix)
+            return b
         }
-        var out = ""
-        for (n, row) in rows.enumerated() {
-            // длинные абзацы отделяем пустой строкой
-            if n > 0 { out += row[0].lines > 1 || rows[n - 1][0].lines > 1 ? "\n\n" : "\n" }
-            var last: TextBlock?
-            for b in row.sorted(by: { $0.rect.minX < $1.rect.minX }) {
-                if let l = last { out += b.rect.minX - l.rect.maxX > 1.5 * b.lineHeight ? "\t" : " " }
-                out += b.text
-                last = b
-            }
-        }
-        return out.replacingOccurrences(of: "Nº", with: "№").replacingOccurrences(of: "N°", with: "№")
     }
 
     static func size(_ s: String, _ font: CGFloat) -> CGSize {
@@ -114,6 +112,19 @@ enum TextLayout {
                            cover: colors.bg, coverSize: r.size)
         let over = a.textFrame.maxX - imageWidth
         if over > 0 { a.points[0].x = max(0, r.minX - over) }
+        return a
+    }
+
+    /// Элемент с самим текстом снимка: строки разбиты так же, а шрифт такой, чтобы их ширина совпала с исходной.
+    static func original(for b: TextBlock, colors: (bg: NSColor, fg: NSColor), imageWidth: CGFloat) -> Annotation {
+        let text = b.original ?? b.text
+        let at100 = text.components(separatedBy: "\n").reduce(0) { $0 + size($1, 100).width }
+        let font = min(max(100 * (b.textWidth ?? b.rect.width) / max(at100, 1), b.lineHeight * 0.5), b.lineHeight * 1.2)
+        let m = (b.lineHeight * 0.12).rounded(.up), r = b.rect.insetBy(dx: -m, dy: -m)
+        var a = Annotation(kind: .text, color: colors.fg, points: [r.origin], text: text, fontSize: font,
+                           cover: colors.bg, coverSize: r.size, coverSource: .original)
+        let f = a.textFrame
+        a.points[0] = CGPoint(x: max(0, min(r.minX, imageWidth - f.width)), y: r.minY - (f.height - r.height) / 2)
         return a
     }
 }
@@ -251,18 +262,22 @@ let warmUpRecognition: Void = {
 final class ImageTranslator {
     typealias Done = (Result<[Annotation], Error>) -> Void
     private let image: CGImage
+    private let hidden: () -> [CGRect]
     private var host: NSView?
     private var done: Done?
     private(set) var isRecognizing = true
 
-    init(image: CGImage) { self.image = image }
+    /// hidden — размытые области; спрашиваем после распознавания, ведь размыть могли, пока оно шло.
+    init(image: CGImage, hidden: @escaping () -> [CGRect]) { self.image = image; self.hidden = hidden }
 
-    static func build(_ blocks: [TextBlock], _ texts: [String], image: CGImage) -> [Annotation] {
-        let px = PixelSampler(image)
-        return zip(blocks, texts).map { b, t in
+    /// Редактируемые элементы на месте абзацев: переводы texts, а без них (кнопка «Текст») — сам распознанный текст.
+    static func build(_ blocks: [TextBlock], _ texts: [String]? = nil, image: CGImage) -> [Annotation] {
+        let px = PixelSampler(image), width = CGFloat(image.width)
+        return blocks.enumerated().map { i, b in
             let colors = px?.colors(b.rect) ?? (.white, .black)
-            return TextLayout.annotation(for: b, text: t, colors: colors, room: px?.freeSpace(rightOf: b.rect, bg: colors.0) ?? 0,
-                                         imageWidth: CGFloat(image.width))
+            guard let texts else { return TextLayout.original(for: b, colors: colors, imageWidth: width) }
+            return TextLayout.annotation(for: b, text: texts[i], colors: colors, room: px?.freeSpace(rightOf: b.rect, bg: colors.0) ?? 0,
+                                         imageWidth: width)
         }
     }
 
@@ -271,8 +286,8 @@ final class ImageTranslator {
         self.done = done
         let image = self.image
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let blocks = Result { TextLayout.paragraphs(try recognizeText(image)) }
-            DispatchQueue.main.async { self?.translate(blocks, in: window) }
+            let lines = Result { try recognizeText(image) }
+            DispatchQueue.main.async { self?.translate(lines, in: window) }
         }
     }
 
@@ -283,11 +298,10 @@ final class ImageTranslator {
         let blocks: [TextBlock]
         switch recognized {
         case .failure(let e): finish(.failure(e)); return
-        case .success(let b): blocks = b
+        case .success(let lines): blocks = TextLayout.paragraphs(TextLayout.visible(lines, hidden: hidden()))
         }
-        guard blocks.contains(where: { $0.text.contains(where: \.isLetter) }) else { finish(.failure(TranslateError.noText)); return }
         let home = LanguageChoice.code(Locale.preferredLanguages.first ?? "ru")
-        guard let plan = LanguageChoice.plan(blocks, home: home) else { finish(.failure(TranslateError.noEnglish)); return }
+        guard let plan = LanguageChoice.plan(blocks, home: home) else { finish(.success([])); return }   // английского нет — молча ничего не делаем
         let source = Locale.Language(identifier: plan.source), target = Locale.Language(identifier: plan.target)
 
         Task { @MainActor [weak self] in
@@ -412,29 +426,53 @@ func translateTest(_ out: String) -> Never {
     put("Сохранить", 40, 340, 24, .black); put("Отменить", 40, 374, 24, .black)
     put("подъезд № 7, ёлка, щётка", 40, 460, 18, .darkGray)
     ctx.restoreGState()
-    let plain = TextLayout.plainText((try? recognizeText(ctx.makeImage()!, languages: russianText)) ?? [])
-    print(plain.split(separator: "\n", omittingEmptySubsequences: false).map { "     | " + $0 }.joined(separator: "\n"))
-    let rows = plain.components(separatedBy: "\n")
-    check(rows.first == "Обновление меняет способ хранения файлов на этом компьютере. Документы останутся на месте, а кто-нибудь из коллег сможет открыть их в Google Docs.",
-          "русский абзац распознаётся и собирается в одну строку")
-    check(rows.contains("Имя\tРазмер") && rows.contains("Отчёт за март\t12,5 МБ"), "строки таблицы — через табуляцию")
-    check(rows.contains("Сохранить") && rows.contains("Отменить"), "пункты списка остаются отдельными")
-    check(rows.last == "подъезд № 7, ёлка, щётка", "мелкий текст, «ё» и «№»")
-    check(TextLayout.plainText([]).isEmpty, "без текста — пусто")
+    let ruImg = ctx.makeImage()!, ruLines = (try? recognizeText(ruImg, languages: russianText)) ?? []
+    let ru = TextLayout.russian(ruLines)
+    for b in ru { print("     [\(b.lines)] \(b.text)") }
+    let ruTexts = ru.map(\.text)
+    check(ruTexts.contains("Обновление меняет способ хранения файлов на этом компьютере. Документы останутся на месте, а кто-нибудь из коллег сможет открыть их в Google Docs."),
+          "русский абзац распознаётся целиком, вместе с английскими словами")
+    check(["Имя", "Размер", "Отчёт за март", "12,5 МБ", "Сохранить", "Отменить"].allSatisfy(ruTexts.contains), "ячейки таблицы и пункты списка — отдельные элементы")
+    check(ruTexts.contains("подъезд № 7, ёлка, щётка"), "мелкий текст, «ё» и «№»")
+    check(TextLayout.russian([block("Save changes"), block("12:45"), block("Готово")]).map(\.text) == ["Готово"], "английские подписи и цифры «Текст» не трогает")
+    let ruItems = ImageTranslator.build(ru, image: ruImg)
+    check(zip(ru, ruItems).allSatisfy { $1.textFrame.insetBy(dx: -1, dy: -1).contains($0.rect) }, "распознанный текст ложится на место исходного")
+    let fonts = zip(ruTexts, ruItems).map { t, a in (a.fontSize, t.hasPrefix("подъезд") ? 18.0 : ["Сохранить", "Отменить"].contains(t) ? 24.0 : 26.0) }
+    check(fonts.allSatisfy { abs($0.0 / $0.1 - 1) < 0.12 }, "размер шрифта как на снимке: " + fonts.map { String(format: "%.0f/%.0f", $0.0, $0.1) }.joined(separator: " "))
+    check(ruItems.contains { $0.text.hasPrefix("Обновление") && $0.text.components(separatedBy: "\n").count == 3 }, "строки абзаца разбиты как на снимке")
+    let secret = ruLines.first { $0.text.hasPrefix("компьютере") }?.rect ?? .zero
+    let shown = TextLayout.russian(TextLayout.visible(ruLines, hidden: [CGRect(x: secret.midX, y: secret.minY, width: 50, height: secret.height)]))
+    check(!shown.contains { $0.text.contains("Документы") } && shown.contains { $0.text.hasPrefix("Обновление") } && shown.contains { $0.text.hasPrefix("нибудь") },
+          "размытая строка не распознаётся, соседние — да")
 
     let c = CanvasView(cgImage: img, scale: 2)
     c.addForTest(Annotation(kind: .arrow, color: .red, width: 8, points: [CGPoint(x: 900, y: 600), CGPoint(x: 900, y: 400)]))
-    c.setTranslations(items)
+    c.setRecognized(items)
     check(c.annotations.count == items.count + 1 && c.annotations.last?.kind == .arrow, "перевод ложится под рисунки")
-    c.setTranslations(items)
+    c.setRecognized(items)
     check(c.annotations.count == items.count + 1, "повторный перевод заменяет прежний")
     if let cg = c.renderCGImage() {
         try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
     }
     c.undo(); c.undo()
     check(c.annotations.count == 1, "перевод отменяется одним шагом")
-    c.setTranslations(items); c.selectForTest(0); c.tool = .textDark
+    c.setRecognized(items); c.selectForTest(0); c.tool = .textDark
     check(c.annotations[0].cover == nil && c.annotations[0].textStyle == .dark, "иконка подложки меняет вид перевода")
+
+    // «Текст» и «Перевести» на одном снимке
+    let d = CanvasView(cgImage: img, scale: 2)
+    func item(_ s: String, _ y: CGFloat, _ src: CoverSource) -> Annotation {
+        Annotation(kind: .text, color: .black, points: [CGPoint(x: 40, y: y)], text: s, fontSize: 30, cover: .white, coverSize: CGSize(width: 200, height: 40), coverSource: src)
+    }
+    d.setRecognized([item("Имя", 100, .original), item("Привет Hello", 200, .original)])
+    d.setRecognized([item("Отмена", 300, .translation), item("Привет, привет", 200, .translation)])
+    check(d.annotations.map(\.text) == ["Отмена", "Привет, привет", "Имя"], "перевод не стирает распознанный текст, на одном месте остаётся последний")
+    d.setRecognized([])
+    check(d.annotations.count == 3, "ничего не нашлось — снимок не меняется")
+    d.undo(); check(d.annotations.map(\.text) == ["Имя", "Привет Hello"], "пустой результат не добавляет шаг отмены")
+    d.beginCrop(); d.cropForTest(CGRect(x: 30, y: 50, width: 400, height: 300)); d.setRecognized([item("Отмена", 300, .translation)])
+    check(d.isCropping && d.annotations[0].points[0].y == 300, "открытая рамка обрезки не сдвигает результат")
+    d.applyCrop(); check(d.annotations[0].points[0] == CGPoint(x: 10, y: 250), "и обрезка потом сдвигает его вместе со снимком")
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
 }

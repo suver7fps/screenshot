@@ -20,7 +20,7 @@ let palette: [(name: String, color: NSColor)] = [
 ]
 
 enum Tool: Int, CaseIterable {
-    case pen, marker, arrow, arrowDashed, arrowTapered, line, rect, ellipse, text, textLight, textDark
+    case pen, marker, arrow, arrowDashed, arrowTapered, line, rect, ellipse, blur, text, textLight, textDark
 
     var symbol: String {
         switch self {
@@ -31,6 +31,7 @@ enum Tool: Int, CaseIterable {
         case .line: return "line.diagonal"
         case .rect: return "rectangle"
         case .ellipse: return "circle"
+        case .blur: return "drop"
         case .text: return "textformat"
         case .textLight, .textDark: return ""   // рисуются вручную
         }
@@ -46,6 +47,7 @@ enum Tool: Int, CaseIterable {
         case .line: return "Линия"
         case .rect: return "Прямоугольник"
         case .ellipse: return "Эллипс"
+        case .blur: return "Размытие (blur): выделите область. Сила — ползунком"
         case .text: return "Текст без фона"
         case .textLight: return "Текст на светлой подложке"
         case .textDark: return "Текст на тёмной подложке"
@@ -62,12 +64,13 @@ enum Tool: Int, CaseIterable {
         case .line: return .line
         case .rect: return .rect
         case .ellipse: return .ellipse
+        case .blur: return .blur
         case .text, .textLight, .textDark: return .text
         }
     }
 }
 
-enum Kind { case pen, marker, arrow, arrowDashed, arrowTapered, line, rect, ellipse, text }
+enum Kind { case pen, marker, arrow, arrowDashed, arrowTapered, line, rect, ellipse, text, blur }
 
 /// Вид текста: без фона, на полупрозрачной белой или чёрной подложке.
 enum TextStyle {
@@ -89,13 +92,21 @@ extension Tool {
 /// Размер задаётся ползунком (значение t в экранных точках); умножается на масштаб снимка (2× на Retina).
 enum Sizes {
     static let minValue: CGFloat = 1, maxValue: CGFloat = 16, initial: CGFloat = 4
-    static func stroke(_ kind: Kind, _ t: CGFloat) -> CGFloat { kind == .marker ? t * 4 + 6 : t }
+    /// Толщина линии; у размытия — его сила (радиус).
+    static func stroke(_ kind: Kind, _ t: CGFloat) -> CGFloat {
+        switch kind {
+        case .marker: return t * 4 + 6
+        case .blur: return t * 2
+        default: return t
+        }
+    }
     static func font(_ t: CGFloat) -> CGFloat { 8 + t * 3 }
     /// Обратный пересчёт: какое значение ползунка соответствует элементу.
     static func value(of a: Annotation, scale: CGFloat) -> CGFloat {
         switch a.kind {
         case .text: return (a.fontSize / scale - 8) / 3
         case .marker: return (a.width / scale - 6) / 4
+        case .blur: return a.width / scale / 2
         default: return a.width / scale
         }
     }
@@ -211,6 +222,9 @@ final class HarmonyView: NSView {
 
 // MARK: - Аннотация
 
+/// Откуда взялся текст с подложкой: «Перевести» или «Текст». Повторное нажатие заменяет только свои элементы.
+enum CoverSource { case translation, original }
+
 struct Annotation {
     var kind: Kind
     var color: NSColor
@@ -219,9 +233,10 @@ struct Annotation {
     var text = ""
     var fontSize: CGFloat = 0
     var textStyle: TextStyle = .plain
-    /// Перевод: непрозрачная подложка под цвет фона, закрывающая исходный текст (размер — не меньше coverSize).
+    /// Перевод или распознанный текст: непрозрачная подложка под цвет фона, закрывающая исходный текст (размер — не меньше coverSize).
     var cover: NSColor?
     var coverSize: CGSize = .zero
+    var coverSource: CoverSource = .translation
 
     var fill: NSColor? { cover ?? textStyle.fill }
     var pad: CGFloat { Annotation.pad(fontSize, style: textStyle, cover: cover) }
@@ -276,6 +291,9 @@ struct Annotation {
             let path = NSBezierPath(ovalIn: rect)
             path.lineWidth = width
             color.setStroke(); path.stroke()
+
+        case .blur:
+            break       // размывает то, что под ним, поэтому рисует его холст: CanvasView.drawBlur
 
         case .text:
             let attr = NSAttributedString(string: text,
@@ -401,6 +419,7 @@ extension Annotation {
         switch kind {
         case .arrow, .arrowDashed: extra = (width * 3.5 + 8) * 0.55
         case .arrowTapered: extra = (width * 4.2 + 10) * 0.62
+        case .blur: extra = 0
         default: extra = width / 2
         }
         return r.insetBy(dx: -extra, dy: -extra)
@@ -415,7 +434,7 @@ extension Annotation {
     /// Ручки: концы линий/стрелок, углы прямоугольника/эллипса/текста/рисунка.
     var handles: [CGPoint] {
         if isLineLike { return [points[0], points[1]] }
-        if kind == .rect || kind == .ellipse || kind == .text || kind == .pen || kind == .marker {
+        if [.rect, .ellipse, .blur, .text, .pen, .marker].contains(kind) {
             let r: CGRect
             switch kind {
             case .text: r = textFrame
@@ -428,16 +447,18 @@ extension Annotation {
         return []
     }
 
-    func hitTest(_ p: CGPoint, tolerance t: CGFloat) -> Bool {
+    /// filled: размытие ловит щелчок всей площадью, иначе — только краем, чтобы поверх него можно было рисовать.
+    func hitTest(_ p: CGPoint, tolerance t: CGFloat, filled: Bool = false) -> Bool {
+        if kind == .blur, filled { return rect.insetBy(dx: -t, dy: -t).contains(p) }
         if kind == .text { return textFrame.insetBy(dx: -t, dy: -t).contains(p) }
         let path = CGMutablePath()
         switch kind {
         case .pen, .marker: path.addLines(between: points.count == 1 ? [points[0], points[0]] : points)
-        case .rect: path.addRect(rect)
+        case .rect, .blur: path.addRect(rect)
         case .ellipse: path.addEllipse(in: rect)
         default: path.addLines(between: [points[0], points[1]])
         }
-        var w = width + 2 * t
+        var w = (kind == .blur ? 0 : width) + 2 * t
         if kind == .arrow || kind == .arrowDashed || kind == .arrowTapered { w = max(w, width * 2 + 2 * t) }
         return path.copy(strokingWithWidth: w, lineCap: .round, lineJoin: .round, miterLimit: 10).contains(p)
     }
@@ -495,7 +516,7 @@ extension Annotation {
 
     /// Упорядочить углы фигуры после перетаскивания ручки.
     mutating func normalize() {
-        guard kind == .rect || kind == .ellipse else { return }
+        guard kind == .rect || kind == .ellipse || kind == .blur else { return }
         let r = rect
         points = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY)]
     }
@@ -586,7 +607,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
             harmony = ColorModel.compound(color)
             harmonyIndex = 0
             if isEditingText { textColor = color; restyleText() }
-            else { applyToSelected(coalesce: true) { $0.color = self.color } }
+            else { applyToSelected(coalesce: true) { if $0.kind != .blur { $0.color = self.color } } }
         }
     }
     private(set) lazy var harmony: [NSColor] = ColorModel.compound(color)
@@ -599,7 +620,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     func pickHarmony(_ i: Int) {
         harmonyIndex = i
         if isEditingText { textColor = nextColor; restyleText() }
-        else { applyToSelected { $0.color = self.nextColor } }
+        else { applyToSelected { if $0.kind != .blur { $0.color = self.nextColor } } }
     }
 
     // Редактирование текста
@@ -677,8 +698,69 @@ final class CanvasView: NSView, NSTextViewDelegate {
     func drawContent() {
         image.draw(in: CGRect(origin: .zero, size: pixelSize), from: .zero, operation: .copy,
                    fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
-        for (i, a) in annotations.enumerated() where !(isEditingText && i == editingIndex) { a.draw() }
-        current?.draw()
+        for (i, a) in annotations.enumerated() where !(isEditingText && i == editingIndex) { draw(a, above: i) }
+        if let current { draw(current, above: annotations.count) }
+        blurCache = blurCache.filter { $0.key <= annotations.count }
+    }
+
+    private func draw(_ a: Annotation, above n: Int) { if a.kind == .blur { drawBlur(a, above: n) } else { a.draw() } }
+
+    // MARK: Размытие
+
+    /// Размытые области: их текст «Текст» и «Перевести» не распознают.
+    var blurAreas: [CGRect] { annotations.filter { $0.kind == .blur }.map(\.rect) }
+
+    /// Готовый размытый кусок и всё, от чего он зависит: пока это не менялось, заново не считаем.
+    private struct BlurPatch { var image: CGImage, below: [Annotation], rect: CGRect, radius: CGFloat, result: CGImage }
+    private var blurCache: [Int: BlurPatch] = [:]
+    private static let blurContext = CIContext(options: [.cacheIntermediates: false])
+
+    /// Размывает снимок вместе с элементами, лежащими ниже (первые n), — иначе они остались бы читаемыми.
+    private func drawBlur(_ a: Annotation, above n: Int) {
+        let r = a.rect.integral.intersection(fullRect)
+        guard r.width >= 1, r.height >= 1 else { return }
+        let area = r.insetBy(dx: -3 * a.width, dy: -3 * a.width).integral.intersection(fullRect)
+        let below = annotations.indices.prefix(n).filter { !(isEditingText && $0 == editingIndex) && annotations[$0].bounds.intersects(area) }
+        let items = below.map { annotations[$0] }
+        if let c = blurCache[n], c.image === cgImage, c.rect == r, c.radius == a.width, c.below == items {
+            put(c.result, in: r); return
+        }
+        let under = bitmap(area) {
+            if let part = cgImage.cropping(to: area) { put(part, in: area) }
+            for i in below { draw(annotations[i], above: i) }
+        }
+        let result = under.flatMap { u -> CGImage? in
+            let blurred = CIImage(cgImage: u).clampedToExtent().applyingGaussianBlur(sigma: Double(a.width))
+            // у Core Image начало координат снизу
+            let cut = CGRect(x: r.minX - area.minX, y: area.maxY - r.maxY, width: r.width, height: r.height)
+            return CanvasView.blurContext.createCGImage(blurred, from: cut, format: .RGBA8, colorSpace: u.colorSpace)
+        }
+        guard let result else { NSColor.gray.setFill(); r.fill(); return }     // не вышло размыть — хотя бы закрываем
+        blurCache[n] = BlurPatch(image: cgImage, below: items, rect: r, radius: a.width, result: result)
+        put(result, in: r)
+    }
+
+    private func put(_ img: CGImage, in r: CGRect) {
+        NSImage(cgImage: img, size: r.size).draw(in: r, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                                                 hints: [.interpolation: NSImageInterpolation.high.rawValue])
+    }
+
+    /// Рисует часть снимка (координаты — его пиксели) в отдельную картинку того же разрешения.
+    private func bitmap(_ area: CGRect, _ content: () -> Void) -> CGImage? {
+        let w = Int(area.width), h = Int(area.height)
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: cgImage.colorSpace ?? srgb, bitmapInfo: info)
+                ?? CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                             space: srgb, bitmapInfo: info) else { return nil }
+        ctx.translateBy(x: -area.minX, y: area.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        content()
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
     }
 
     /// Фон панели со снимком: чуть темнее окна, как сгруппированные блоки в «Системных настройках».
@@ -719,6 +801,14 @@ final class CanvasView: NSView, NSTextViewDelegate {
         NSGraphicsContext.restoreGraphicsState()
 
         if cropRect != nil { drawCrop() } else { drawSelection() }
+        if let current, current.kind == .blur { dashedFrame(current.rect) }     // на ровном фоне размытия не видно
+    }
+
+    private func dashedFrame(_ b: CGRect) {
+        let p = NSBezierPath(rect: viewRect(b))
+        p.lineWidth = 1
+        p.setLineDash([5, 3], count: 2, phase: 0)
+        NSColor.controlAccentColor.setStroke(); p.stroke()
     }
 
     /// Рамка и ручки выделенного элемента (только на экране, в файл не попадают).
@@ -726,14 +816,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
         guard !isEditingText, let i = selected, i < annotations.count else { return }
         let a = annotations[i]
         let accent = NSColor.controlAccentColor
-        if a.kind == .pen || a.kind == .marker {
-            let b = a.strokeBox
-            let o = toView(b.origin)
-            let r = CGRect(x: o.x, y: o.y, width: b.width * viewScale, height: b.height * viewScale)
-            let p = NSBezierPath(rect: r)
-            p.lineWidth = 1
-            p.setLineDash([5, 3], count: 2, phase: 0)
-            accent.setStroke(); p.stroke()
+        if a.kind == .pen || a.kind == .marker || a.kind == .blur {
+            dashedFrame(a.strokeBox)
         } else if a.handles.isEmpty || a.kind == .text {
             let b = a.bounds
             let o = toView(b.origin)
@@ -756,20 +840,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     func renderCGImage() -> CGImage? {
         commitText()
         applyCrop()     // рамка обрезки на экране — значит, в файл идёт то, что в ней
-        let w = cgImage.width, h = cgImage.height
-        let info = CGImageAlphaInfo.premultipliedLast.rawValue
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: cgImage.colorSpace ?? srgb, bitmapInfo: info)
-                ?? CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                             space: srgb, bitmapInfo: info) else { return nil }
-        ctx.translateBy(x: 0, y: CGFloat(h))
-        ctx.scaleBy(x: 1, y: -1)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        drawContent()
-        NSGraphicsContext.restoreGraphicsState()
-        return ctx.makeImage()
+        return bitmap(fullRect) { drawContent() }
     }
 
     // MARK: Поиск под курсором
@@ -782,7 +853,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     private func elementAt(_ p: CGPoint) -> Int? {
         let tol = 5 / viewScale
-        return annotations.indices.reversed().first { annotations[$0].hitTest(p, tolerance: tol) }
+        return annotations.indices.reversed().first { annotations[$0].hitTest(p, tolerance: tol, filled: tool == .blur) }
     }
 
     // MARK: Курсор
@@ -902,8 +973,12 @@ final class CanvasView: NSView, NSTextViewDelegate {
             current = nil
             if c.kind == .pen || c.kind == .marker {
                 add(c)
-            } else if hypot(c.points[0].x - c.points[1].x, c.points[0].y - c.points[1].y) > 2 {
+            } else if c.kind == .blur ? min(c.rect.width, c.rect.height) > 2
+                        : hypot(c.points[0].x - c.points[1].x, c.points[0].y - c.points[1].y) > 2 {
                 add(c)
+            } else {
+                // просто щелчок внутри размытия другим инструментом — выделить его
+                selected = annotations.indices.reversed().first { annotations[$0].kind == .blur && annotations[$0].rect.contains(c.points[0]) }
             }
         case .handle:
             if let i = selected { annotations[i].normalize() }
@@ -925,7 +1000,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
             let ang = (atan2(dy, dx) / step).rounded() * step
             let len = hypot(dx, dy)
             return CGPoint(x: a.x + cos(ang) * len, y: a.y + sin(ang) * len)
-        case .rect, .ellipse:
+        case .rect, .ellipse, .blur:
             let m = max(abs(dx), abs(dy))
             return CGPoint(x: a.x + (dx < 0 ? -m : m), y: a.y + (dy < 0 ? -m : m))
         default:
@@ -991,17 +1066,25 @@ final class CanvasView: NSView, NSTextViewDelegate {
         pushUndo()
         annotations.append(a)
         selected = annotations.count - 1
-        harmonyIndex = (harmonyIndex + 1) % harmony.count   // следующий элемент — следующий цвет палитры
+        if a.kind != .blur { harmonyIndex = (harmonyIndex + 1) % harmony.count }   // следующий элемент — следующий цвет палитры
         needsDisplay = true
     }
 
-    /// Перевод: одним шагом отмены кладёт переводы поверх исходного текста (под рисунки пользователя),
-    /// заменяя прежний перевод, если он был.
-    func setTranslations(_ items: [Annotation]) {
+    /// Перевод или распознанный текст: одним шагом отмены кладёт элементы поверх исходного текста (под рисунки пользователя).
+    /// Заменяет прежний результат той же кнопки и то, что лежит на том же месте от другой.
+    func setRecognized(_ items: [Annotation]) {
+        guard let source = items.first?.coverSource else { return }
         commitText()
-        applyCrop()
         pushUndo()
-        annotations = items + annotations.filter { $0.cover == nil }
+        let frames = items.map(\.textFrame)
+        annotations = items + annotations.filter { a in
+            guard a.cover != nil else { return true }
+            let f = a.textFrame
+            return a.coverSource != source && !frames.contains { n in
+                let both = n.intersection(f)
+                return !both.isNull && both.width * both.height > 0.5 * min(n.width * n.height, f.width * f.height)
+            }
+        }
         selected = nil
         needsDisplay = true
     }
@@ -1262,10 +1345,11 @@ final class CanvasView: NSView, NSTextViewDelegate {
         tv.removeFromSuperview()
         if window?.firstResponder == nil || window?.firstResponder === tv { window?.makeFirstResponder(self) }
         let empty = str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let new = Annotation(kind: .text, color: textColor, points: [textOrigin],
+        var new = Annotation(kind: .text, color: textColor, points: [textOrigin],
                              text: str, fontSize: textFontSize, textStyle: textStyle,
                              cover: textCover, coverSize: textCoverSize)
         if let i = editingIndex, i < annotations.count {
+            new.coverSource = annotations[i].coverSource
             if empty {
                 pushUndo(); annotations.remove(at: i); selected = nil
             } else {
@@ -1355,90 +1439,6 @@ class HoverButton: NSButton {
             needsDisplay = true
         }
     }
-}
-
-// MARK: - Распознанный текст
-
-/// Содержимое всплывающего окна кнопки «Текст». Текст уже в буфере; здесь его можно прочитать и скопировать часть (⌘C).
-final class TextResultController: NSViewController {
-    private let text: String
-    private let onEscape: () -> Void
-    private let textView = NSTextView()
-    private let status = NSTextField(labelWithString: "Скопировано в буфер обмена")
-
-    init(_ text: String, onEscape: @escaping () -> Void) {
-        self.text = text
-        self.onEscape = onEscape
-        super.init(nibName: nil, bundle: nil)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    static func copy(_ s: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-    }
-
-    override func loadView() {
-        let width: CGFloat = 440, inset: CGFloat = 14
-        let tabs = NSMutableParagraphStyle()
-        tabs.tabStops = []
-        tabs.defaultTabInterval = 130       // колонки таблиц стоят ровно
-        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: tabs]))
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: inset - 5, height: inset)
-        textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
-        textView.frame = NSRect(x: 0, y: 0, width: width, height: 10)
-        textView.textContainer?.containerSize = NSSize(width: width - 2 * (inset - 5), height: 1e7)
-        textView.textContainer?.widthTracksTextView = true
-        textView.layoutManager?.ensureLayout(for: textView.textContainer!)
-        let needed = (textView.layoutManager?.usedRect(for: textView.textContainer!).height ?? 0) + 2 * inset
-        let height = min(max(needed, 56), 340)
-
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 44, width: width, height: height))
-        scroll.documentView = textView
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = needed > height
-        scroll.autohidesScrollers = true
-        scroll.autoresizingMask = [.width, .height]
-
-        status.textColor = .secondaryLabelColor
-        status.font = .systemFont(ofSize: 12)
-        status.sizeToFit()
-        status.setFrameOrigin(NSPoint(x: inset, y: (44 - status.frame.height) / 2))
-
-        let again = HoverButton.make(title: " Скопировать всё", image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil),
-                                     tip: "Скопировать весь текст ещё раз") { [weak self] in
-            guard let self else { return }
-            TextResultController.copy(self.text)
-            self.status.stringValue = "Скопировано ещё раз"
-            self.status.sizeToFit()
-        }
-        again.baseTint = .labelColor
-        again.font = .systemFont(ofSize: 13)
-        again.imageHugsTitle = true
-        again.frame = NSRect(x: width - 150 - 8, y: 7, width: 150, height: 30)
-        again.autoresizingMask = [.minXMargin]
-
-        let line = NSBox(frame: NSRect(x: 0, y: 43, width: width, height: 1))
-        line.boxType = .separator
-        line.autoresizingMask = [.width]
-        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height + 44))
-        for v in [scroll, line, status, again] as [NSView] { view.addSubview(v) }
-        preferredContentSize = view.frame.size
-    }
-
-    override func viewDidAppear() {
-        super.viewDidAppear()
-        // Клавиатура — тексту: иначе ⌘C скопировала бы снимок и закрыла редактор
-        view.window?.makeKey()
-        view.window?.makeFirstResponder(textView)
-    }
-
-    override func cancelOperation(_ sender: Any?) { onEscape() }
 }
 
 // MARK: - Окно редактора
@@ -1607,6 +1607,8 @@ final class EditorController: NSObject, NSWindowDelegate {
         return b
     }
 
+    private let translateTip = "Перевести английский текст на снимке (⌘T). Повторно — перевести заново, ⌘Z — вернуть как было"
+    private let textTip = "Сделать русский текст на снимке редактируемым (⌘⇧T). Двойной клик по тексту — править, ⌘Z — вернуть как было"
     private var translateButton: HoverButton!
     private var textButton: HoverButton!
 
@@ -1621,7 +1623,7 @@ final class EditorController: NSObject, NSWindowDelegate {
                               target: self, action: #selector(sliderChanged(_:)))
         slider.isContinuous = true
         slider.controlSize = .small
-        slider.toolTip = "Размер: толщина линий и размер текста"
+        slider.toolTip = "Размер: толщина линий, размер текста, сила размытия"
         slider.widthAnchor.constraint(equalToConstant: 120).isActive = true
         canvas.onSelectionSize = { [weak slider] v in slider?.doubleValue = Double(v) }
         let small = NSImageView(image: dot(5)), big = NSImageView(image: dot(13))
@@ -1675,7 +1677,7 @@ final class EditorController: NSObject, NSWindowDelegate {
         let save = button("Сохранить", "square.and.arrow.down", "Сохранить PNG в Загрузки/Screenshots и закрыть (⌘S)") {
             [weak self] in self?.saveImage(nil)
         }
-        let translate = button("Перевести", "translate", "Перевести английский текст на снимке (⌘T). Повторно — перевести заново, ⌘Z — вернуть как было") {
+        let translate = button("Перевести", "translate", translateTip) {
             [weak self] in self?.translateImage(nil)
         }
         translateButton = translate
@@ -1685,7 +1687,7 @@ final class EditorController: NSObject, NSWindowDelegate {
             crop.chosen = self.canvas.isCropping
             crop.title = self.canvas.isCropping ? " Готово" : " Обрезать"
         }
-        let text = button("Текст", "text.viewfinder", "Распознать русский текст на снимке и скопировать его в буфер обмена (⌘⇧T)") {
+        let text = button("Текст", "text.viewfinder", textTip) {
             [weak self] in self?.recognizeImageText(nil)
         }
         textButton = text
@@ -1771,10 +1773,10 @@ final class EditorController: NSObject, NSWindowDelegate {
     @objc func translateImage(_ sender: Any?) {
         guard translator == nil else { return }
         guard #available(macOS 15, *) else {
-            showTranslateMessage("Перевод доступен в macOS 15 и новее", nil); return
+            showFailure(on: translateButton, " Перевести", translateTip, TranslateError.needsNewerSystem); return
         }
         canvas.applyCrop()
-        let t = ImageTranslator(image: canvas.cgImage)
+        let t = ImageTranslator(image: canvas.cgImage) { [weak self] in self?.canvas.blurAreas ?? [] }
         translator = t
         translateButton.title = " Перевожу…"
         translateButton.isEnabled = false
@@ -1789,21 +1791,18 @@ final class EditorController: NSObject, NSWindowDelegate {
             self.translateButton.isEnabled = true
             guard self.window.isVisible else { return }
             switch result {
-            case .success(let items): self.canvas.setTranslations(items)
-            case .failure(let e): if !(e is CancellationError) { self.showTranslateMessage("Не удалось перевести", e.localizedDescription) }
+            case .success(let items): self.canvas.setRecognized(items)
+            case .failure(let e): if !(e is CancellationError) { self.showFailure(on: self.translateButton, " Перевести", self.translateTip, e) }
             }
         }
     }
 
     private var textJob = 0             // номер текущего распознавания: результат прежнего снимка отбрасывается
-    private var textPopover: NSPopover?
 
-    /// Распознаёт русский текст, сразу кладёт его в буфер обмена и показывает над кнопкой.
+    /// Распознаёт русский текст и кладёт его поверх снимка редактируемыми элементами — так же, как «Перевести» кладёт перевод.
     @objc func recognizeImageText(_ sender: Any?) {
         guard textButton.isEnabled else { return }
-        canvas.commitText()
         canvas.applyCrop()
-        textPopover?.close()
         textJob += 1
         let job = textJob, image = canvas.cgImage
         textButton.title = " Распознаю…"
@@ -1813,15 +1812,16 @@ final class EditorController: NSObject, NSWindowDelegate {
             self.textButton.title = " Готовлю распознавание, около минуты…"
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { TextLayout.plainText(try recognizeText(image, languages: russianText)) }
+            let result = Result { try recognizeText(image, languages: russianText) }
             DispatchQueue.main.async {
                 guard let self, self.textJob == job else { return }
                 self.finishText()
                 guard self.window.isVisible else { return }
                 switch result {
-                case .success(let s) where !s.isEmpty: self.showText(s)
-                case .success: self.showTranslateMessage("На снимке не нашлось текста", nil)
-                case .failure(let e): self.showTranslateMessage("Не удалось распознать текст", e.localizedDescription)
+                case .success(let lines):
+                    let blocks = TextLayout.russian(TextLayout.visible(lines, hidden: self.canvas.blurAreas))
+                    self.canvas.setRecognized(ImageTranslator.build(blocks, image: image))
+                case .failure(let e): self.showFailure(on: self.textButton, " Текст", self.textTip, e)
                 }
             }
         }
@@ -1833,23 +1833,18 @@ final class EditorController: NSObject, NSWindowDelegate {
         textButton.isEnabled = true
     }
 
-    private func showText(_ s: String) {
-        TextResultController.copy(s)
-        let p = NSPopover()
-        p.behavior = .transient
-        p.contentViewController = TextResultController(s) { [weak p] in p?.close() }
-        p.show(relativeTo: textButton.bounds, of: textButton, preferredEdge: .minY)   // кнопка перевёрнута: minY — верхний край
-        textPopover = p
+    /// Окон и уведомлений нет: о настоящей ошибке пару секунд говорит сама кнопка, причина — в её подсказке.
+    private func showFailure(on b: HoverButton, _ title: String, _ tip: String, _ error: Error) {
+        let failed = " Не удалось"
+        b.title = failed
+        b.toolTip = error.localizedDescription
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak b] in
+            b?.toolTip = tip
+            if b?.title == failed { b?.title = title }
+        }
     }
 
-    private func showTranslateMessage(_ title: String, _ text: String?) {
-        let a = NSAlert()
-        a.messageText = title
-        a.informativeText = text ?? ""
-        a.beginSheetModal(for: window)
-    }
-
-    func windowWillClose(_ notification: Notification) { translator?.cancel(); textJob += 1; textPopover?.close(); onClose?() }
+    func windowWillClose(_ notification: Notification) { translator?.cancel(); textJob += 1; onClose?() }
 }
 
 // MARK: - Выделение области
@@ -2239,13 +2234,18 @@ func uiSnapshot(_ out: String, dark: Bool) {
     let g = CGGradient(colorsSpace: nil, colors: [NSColor.systemTeal.cgColor, NSColor.systemIndigo.cgColor] as CFArray,
                        locations: nil)!
     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: w, y: h), options: [])
+    let demo = ProcessInfo.processInfo.environment["DEMO"]
+    if demo == "blur" {
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        for (i, s) in ["Почта: name@example.com", "Телефон: +7 000 000-00-00", "Адрес: улица Примерная, 1"].enumerated() {
+            (s as NSString).draw(at: NSPoint(x: 700, y: 640 - i * 60), withAttributes: [.font: NSFont.systemFont(ofSize: 32), .foregroundColor: NSColor.white])
+        }
+    }
     let ed = EditorController(cgImage: ctx.makeImage()!, scale: 2, screen: NSScreen.main!)
-    var view = ed.window.contentView!
-    let panel = TextResultController("Обновление меняет способ хранения файлов на этом компьютере. Документы останутся на месте.\n\nИмя\tРазмер\nОтчёт за март\t12,5 МБ") {}
-    if ProcessInfo.processInfo.environment["DEMO"] == "text" { view = panel.view; ed.window.contentView = view }
+    let view = ed.window.contentView!
     ed.window.appearance = NSApp.appearance
     view.layoutSubtreeIfNeeded()
-    if ProcessInfo.processInfo.environment["DEMO"] != nil {
+    if demo != nil {
         let c = ed.canvas
         c.addForTest(Annotation(kind: .rect, color: palette[0].color, width: 8, points: [CGPoint(x: 150, y: 150), CGPoint(x: 600, y: 420)]))
         c.addForTest(Annotation(kind: .text, color: palette[0].color, points: [CGPoint(x: 160, y: 470)], text: "Двойной клик — правка",
@@ -2253,7 +2253,10 @@ func uiSnapshot(_ out: String, dark: Bool) {
         c.addForTest(Annotation(kind: .arrowTapered, color: palette[0].color, width: 8,
                                 points: [CGPoint(x: 1100, y: 650), CGPoint(x: 700, y: 330)]))
         c.selectForTest(1)
-        if ProcessInfo.processInfo.environment["DEMO"] == "crop" { c.beginCrop(); c.cropForTest(CGRect(x: 120, y: 110, width: 900, height: 480)) }
+        if demo == "blur" {
+            c.addForTest(Annotation(kind: .blur, color: .clear, width: c.strokeWidth(for: Tool.blur), points: [CGPoint(x: 560, y: 110), CGPoint(x: 1140, y: 225)]))
+        }
+        if demo == "crop" { c.beginCrop(); c.cropForTest(CGRect(x: 120, y: 110, width: 900, height: 480)) }
     }
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
     view.cacheDisplay(in: view.bounds, to: rep)
@@ -2490,6 +2493,58 @@ func logicTest() {
     check(k.renderCGImage()?.width == 300, "копирование и сохранение применяют рамку")
     ce.cropImage(nil); k.cropForTest(CGRect(x: 0, y: 0, width: 200, height: 100)); k.tool = .arrow
     check(!k.isCropping && k.pixelSize.width == 200, "выбор инструмента применяет рамку")
+
+    // Размытие: белый снимок 800×500, чёрная правая половина
+    ctx.setFillColor(.white); ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
+    ctx.setFillColor(.black); ctx.fill(CGRect(x: 400, y: 0, width: 400, height: 500))
+    let be = EditorController(cgImage: ctx.makeImage()!, scale: 2, screen: NSScreen.main!)
+    be.window.contentView!.layoutSubtreeIfNeeded()
+    let b = be.canvas
+    func bdrag(_ a: CGPoint, _ z: CGPoint) {
+        func e(_ t: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: t, location: b.convert(b.toView(p), to: nil), modifierFlags: [], timestamp: 0, windowNumber: be.window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        b.mouseDown(with: e(.leftMouseDown, a)); b.mouseDragged(with: e(.leftMouseDragged, z)); b.mouseUp(with: e(.leftMouseUp, z))
+    }
+    func gray(_ x: Int, _ y: Int) -> CGFloat {
+        b.renderCGImage().flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.greenComponent } ?? -1
+    }
+    b.tool = .blur
+    bdrag(CGPoint(x: 300, y: 100), CGPoint(x: 500, y: 300))
+    check(b.annotations.count == 1 && b.annotations[0].kind == .blur && b.selectedForTest == 0 && b.harmonyIndex == 0, "размытие рисуется рамкой и не тратит цвет палитры")
+    check(gray(395, 200) < 0.95 && gray(405, 200) > 0.05, "граница под рамкой размывается")
+    check(gray(395, 50) > 0.99 && gray(405, 50) < 0.01 && gray(395, 305) > 0.99, "за рамкой снимок не меняется")
+    let weak = gray(370, 200)
+    be.sliderChanged(NSSlider(value: 16, minValue: 1, maxValue: 16, target: nil, action: nil))
+    check(b.annotations[0].width == 64 && gray(370, 200) < weak - 0.05, "ползунок усиливает размытие")
+    b.undo(); check(b.annotations[0].width == 16 && abs(gray(370, 200) - weak) < 0.01, "сила размытия отменяется")
+    let depth = b.annotations
+    b.selectForTest(0); b.color = blue; b.pickHarmony(1)
+    check(b.annotations == depth, "цвет к размытию не применяется")
+    b.selectForTest(nil); bdrag(CGPoint(x: 400, y: 200), CGPoint(x: 400, y: 260))
+    check(b.annotations.count == 1 && b.annotations[0].rect == CGRect(x: 300, y: 160, width: 200, height: 200), "размытие перетаскивается за любое место")
+    check(gray(395, 120) > 0.99 && gray(395, 350) < 0.95, "размывается то, что под рамкой теперь")
+    b.undo()
+    b.tool = .line; bdrag(CGPoint(x: 320, y: 200), CGPoint(x: 360, y: 200))
+    check(b.annotations.count == 2 && b.annotations[1].kind == .line && gray(340, 200) < 0.9, "поверх размытия можно рисовать")
+    bdrag(CGPoint(x: 350, y: 250), CGPoint(x: 350, y: 250))
+    check(b.selectedForTest == 0 && b.annotations.count == 2, "щелчок внутри размытия выделяет его")
+    b.undo(); b.undo()
+    // Элемент под размытием тоже должен стать нечитаемым: чёрный текст на белом
+    b.addForTest(Annotation(kind: .text, color: .black, points: [CGPoint(x: 60, y: 180)], text: "пароль", fontSize: 40))
+    func contrast() -> CGFloat {
+        guard let cg = b.renderCGImage() else { return 0 }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        let row = (60..<220).map { rep.colorAt(x: $0, y: 208)?.usingColorSpace(.sRGB)?.greenComponent ?? 0 }
+        return zip(row, row.dropFirst()).map { abs($0 - $1) }.max()!
+    }
+    let sharp = contrast()
+    b.addForTest(Annotation(kind: .blur, color: .clear, width: 16, points: [CGPoint(x: 40, y: 160), CGPoint(x: 260, y: 250)]))
+    check(sharp > 0.3 && contrast() < 0.05, "размытие закрывает и текст, добавленный раньше него (\(sharp) → \(contrast()))")
+    check(b.blurAreas == [CGRect(x: 40, y: 160, width: 220, height: 90)], "размытые области известны распознаванию")
+    b.beginCrop(); b.cropForTest(CGRect(x: 20, y: 100, width: 600, height: 300)); b.applyCrop()
+    check(b.annotations.last?.rect == CGRect(x: 20, y: 60, width: 220, height: 90), "обрезка сдвигает размытие вместе со снимком")
 
     // Выделение области не должно активировать программу и должно показываться на любом рабочем столе
     let o = OverlayWindow(screen: NSScreen.main!)
