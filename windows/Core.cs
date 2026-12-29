@@ -173,6 +173,12 @@ namespace Shot
         public string Text = "";
         public float FontSize;
         public TextStyle TextStyle;
+        public Color? Cover;           // перевод: непрозрачная подложка цвета снимка, закрывает исходный текст
+        public SizeF CoverSize;        // рамка перевода не меньше исходного текста
+
+        /// Подложка: цвет снимка под переводом или подложка вида текста.
+        public Color? Fill => Cover ?? TextStyle.Fill();
+        public float Pad => Cover.HasValue ? CoverPadding(FontSize) : TextStyle != TextStyle.Plain ? Padding(FontSize) : 0;
 
         public Annotation Clone()
         {
@@ -183,12 +189,14 @@ namespace Shot
 
         public bool SameAs(Annotation o) =>
             o != null && Kind == o.Kind && Color.ToArgb() == o.Color.ToArgb() && Width == o.Width && Text == o.Text
-            && FontSize == o.FontSize && TextStyle == o.TextStyle && Points.SequenceEqual(o.Points);
+            && FontSize == o.FontSize && TextStyle == o.TextStyle
+            && Cover == o.Cover && CoverSize == o.CoverSize && Points.SequenceEqual(o.Points);
 
         public bool IsLineLike => Kind == Kind.Line || Kind == Kind.Arrow || Kind == Kind.ArrowDashed || Kind == Kind.ArrowTapered;
         public bool IsStroke => Kind == Kind.Pen || Kind == Kind.Marker;
 
         public static float Padding(float fontSize) => Geo.RoundAway(fontSize * 0.35f);
+        public static float CoverPadding(float fontSize) => Geo.RoundAway(fontSize * 0.12f);
 
         public RectangleF Rect
         {
@@ -205,10 +213,10 @@ namespace Shot
             get
             {
                 var size = TextMetrics.Measurer.Measure(Text, FontSize);
-                bool bg = TextStyle != TextStyle.Plain;
-                float pad = bg ? Padding(FontSize) : 0;
+                float pad = Pad;
                 return new RectangleF(Points[0].X, Points[0].Y,
-                    (float)Math.Ceiling(size.Width) + 2 * pad + (bg ? 0 : 1), (float)Math.Ceiling(size.Height) + 2 * pad);
+                    Math.Max(CoverSize.Width, (float)Math.Ceiling(size.Width) + 2 * pad + (Fill.HasValue ? 0 : 1)),
+                    Math.Max(CoverSize.Height, (float)Math.Ceiling(size.Height) + 2 * pad));
             }
         }
 
@@ -303,7 +311,9 @@ namespace Shot
             var fixedPt = orig.Handles[(h + 2) % 4];
             float k = Math.Max(Math.Abs(p.X - fixedPt.X) / Math.Max(f0.Width, 1), Math.Abs(p.Y - fixedPt.Y) / Math.Max(f0.Height, 1));
             var a = orig.Clone();
-            a.FontSize = Math.Max(minFont, orig.FontSize * k);
+            a.FontSize = Math.Max(Math.Min(minFont, orig.FontSize), orig.FontSize * k);
+            k = a.FontSize / orig.FontSize;
+            a.CoverSize = new SizeF(orig.CoverSize.Width * k, orig.CoverSize.Height * k);
             var f = a.TextFrame;
             float x = (h == 0 || h == 3) ? fixedPt.X - f.Width : fixedPt.X;
             float y = (h == 0 || h == 1) ? fixedPt.Y - f.Height : fixedPt.Y;
@@ -353,10 +363,13 @@ namespace Shot
         public int Caret;
         public bool AllSelected;          // после двойного клика весь текст выделен: ввод заменяет его
         public int? EditingIndex;         // индекс правимого существующего текста
+        public Color? Cover;              // подложка перевода сохраняется при правке
+        public SizeF CoverSize;
 
         public Annotation ToAnnotation() => new Annotation
         {
             Kind = Kind.Text, Color = Color, Points = new List<PointF> { Origin }, Text = Text, FontSize = FontSize, TextStyle = Style,
+            Cover = Cover, CoverSize = CoverSize,
         };
 
         /// Строка с кареткой и текст этой строки до каретки — для отрисовки каретки.
@@ -428,9 +441,9 @@ namespace Shot
             set
             {
                 tool = value;
-                if (value.IsText() && IsEditingText) { TextEdit.Style = value.TextStyle(); Changed?.Invoke(); return; }
+                if (value.IsText() && IsEditingText) { TextEdit.Style = value.TextStyle(); TextEdit.Cover = null; TextEdit.CoverSize = SizeF.Empty; Changed?.Invoke(); return; }
                 CommitText();
-                if (value.IsText()) ApplyToSelected(false, a => { if (a.Kind == Kind.Text) a.TextStyle = value.TextStyle(); });
+                if (value.IsText()) ApplyToSelected(false, a => { if (a.Kind == Kind.Text) { a.TextStyle = value.TextStyle(); a.Cover = null; a.CoverSize = SizeF.Empty; } });
             }
         }
 
@@ -728,6 +741,16 @@ namespace Shot
             Changed?.Invoke();
         }
 
+        /// Вставить перевод: под рисунками пользователя, вместо прежнего перевода, одним шагом отмены.
+        public void SetTranslations(IEnumerable<Annotation> items)
+        {
+            CommitText();
+            drag = DragMode.None; Current = null; dragOrigin = null;
+            PushUndo();
+            Annotations = items.Concat(Annotations.Where(a => !a.Cover.HasValue)).ToList();
+            Selected = null;
+        }
+
         public void Undo()
         {
             if (IsEditingText) { CancelText(); return; }
@@ -764,6 +787,7 @@ namespace Shot
             {
                 Origin = a.Points[0], Style = a.TextStyle, Color = a.Color, FontSize = a.FontSize,
                 Text = a.Text, Caret = a.Text.Length, AllSelected = a.Text.Length > 0, EditingIndex = i,
+                Cover = a.Cover, CoverSize = a.CoverSize,
             };
             Changed?.Invoke();
         }

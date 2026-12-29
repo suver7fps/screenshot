@@ -10,5 +10,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Core.cs" />
+    <Compile Include="../Translate.cs" />
   </ItemGroup>
 </Project>

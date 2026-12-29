@@ -4,9 +4,11 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Media;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Shot
@@ -374,13 +376,13 @@ namespace Shot
             if (t.AllSelected)
                 using (var b = new SolidBrush(Color.FromArgb(70, Theme.Accent))) g.FillRectangle(b, frame);
             Render.Draw(g, a);
-            if (t.Style == TextStyle.Plain)
+            if (!a.Fill.HasValue)
                 using (var pen = new Pen(Color.FromArgb(180, Theme.Accent), Scale * k) { DashPattern = new[] { 4f, 3f } })
                     g.DrawRectangle(pen, frame.X - 3 * Scale * k, frame.Y - 3 * Scale * k, frame.Width + 6 * Scale * k, frame.Height + 6 * Scale * k);
             if (caretOn && !t.AllSelected)
             {
                 t.CaretPosition(out var line, out var prefix);
-                float pad = t.Style == TextStyle.Plain ? 0 : Annotation.Padding(t.FontSize);
+                float pad = a.Pad;
                 float lh = measurer.LineHeight(t.FontSize);
                 float x = t.Origin.X + pad + measurer.Width(prefix, t.FontSize);
                 float y = t.Origin.Y + pad + line * lh;
@@ -412,8 +414,8 @@ namespace Shot
             }
         }
 
-        /// Итоговое изображение в полном разрешении снимка.
-        public Bitmap RenderImage()
+        /// Итоговое изображение в полном разрешении снимка. only — какие элементы рисовать (по умолчанию все).
+        public Bitmap RenderImage(Func<Annotation, bool> only = null)
         {
             Editor.CommitText();
             var bmp = new Bitmap(Image.Width, Image.Height, PixelFormat.Format24bppRgb);
@@ -423,7 +425,7 @@ namespace Shot
                 g.DrawImage(Image, new Rectangle(0, 0, Image.Width, Image.Height), 0, 0, Image.Width, Image.Height, GraphicsUnit.Pixel);
                 g.CompositingMode = CompositingMode.SourceOver;
                 Render.Setup(g);
-                foreach (var a in Editor.Annotations) Render.Draw(g, a);
+                foreach (var a in Editor.Annotations) if (only == null || only(a)) Render.Draw(g, a);
             }
             return bmp;
         }
@@ -535,12 +537,15 @@ namespace Shot
         Slider slider;
         GradientStrip hueStrip, brightStrip;
         HarmonySwatches harmony;
-        FlatButton undoB, redoB, copyB, saveB;
+        FlatButton undoB, redoB, translateB, googleB, copyB, saveB;
+        readonly float imgScale;
+        bool translating;
         IconView smallDot, bigDot;
         Separator sep1, sep2;
 
         public EditorForm(Bitmap shot, float imgScale, Screen screen, GdiMeasurer measurer, Icon icon)
         {
+            this.imgScale = imgScale;
             editor = new Editor(new SizeF(shot.Width, shot.Height), imgScale);
             canvas = new Canvas(shot, editor, measurer) { Theme = theme };
             s = Native.ScaleAt(new Point(screen.Bounds.X + screen.Bounds.Width / 2, screen.Bounds.Y + screen.Bounds.Height / 2));
@@ -620,6 +625,10 @@ namespace Shot
 
             undoB = bottom.Add(new FlatButton { Icon = Icons.Undo, Tip = "Отменить (Ctrl+Z)", OnClick = () => { editor.Undo(); canvas.Focus(); } });
             redoB = bottom.Add(new FlatButton { Icon = Icons.Redo, Tip = "Повторить (Ctrl+Y)", OnClick = () => { editor.Redo(); canvas.Focus(); } });
+            translateB = bottom.Add(new FlatButton { Icon = Icons.Translate, Label = "Перевести", Primary = true,
+                                                     Tip = "Перевести текст прямо на снимке (Ctrl+T). Распознанный текст отправляется в Google", OnClick = TranslateShot });
+            googleB = bottom.Add(new FlatButton { Icon = Icons.External, Label = "Google", Primary = true,
+                                                  Tip = "Открыть снимок в Google Переводчике (Ctrl+Shift+T): он уже в буфере, на странице нажмите Ctrl+V", OnClick = OpenGoogle });
             copyB = bottom.Add(new FlatButton { Icon = Icons.Copy, Label = "Копировать", Primary = true,
                                                 Tip = "Скопировать в буфер обмена и закрыть (Ctrl+C)", OnClick = CopyAndClose });
             saveB = bottom.Add(new FlatButton { Icon = Icons.Save, Label = "Сохранить", Primary = true,
@@ -661,6 +670,9 @@ namespace Shot
             int bw = I(124 * s);
             saveB.Bounds = new Rectangle(cs.Width - I(16 * s) - bw, by, bw, bh);
             copyB.Bounds = new Rectangle(saveB.Bounds.X - I(6 * s) - bw, by, bw, bh);
+            int gw = I(96 * s);
+            googleB.Bounds = new Rectangle(copyB.Bounds.X - I(6 * s) - gw, by, gw, bh);
+            translateB.Bounds = new Rectangle(googleB.Bounds.X - I(6 * s) - bw, by, bw, bh);
 
             canvas.Scale = s;
             int ct = top.Bottom + I(10 * s);
@@ -677,6 +689,8 @@ namespace Shot
                 case Keys.Control | Keys.Shift | Keys.Z: editor.Redo(); return true;
                 case Keys.Control | Keys.C: CopyAndClose(); return true;
                 case Keys.Control | Keys.S: SaveAndClose(); return true;
+                case Keys.Control | Keys.T: TranslateShot(); return true;
+                case Keys.Control | Keys.Shift | Keys.T: OpenGoogle(); return true;
                 case Keys.Control | Keys.A: editor.SelectAllText(); return true;
                 case Keys.Control | Keys.Enter: editor.KeyDown(EditorKey.Enter, false, true); return true;
                 case Keys.Control | Keys.V:
@@ -689,19 +703,62 @@ namespace Shot
 
         // MARK: Действия
 
+        static string HomeLanguage => ImageTranslator.GoogleCode(CultureInfo.CurrentUICulture.Name);
+
+        void Warn(string text) => MessageBox.Show(this, text, "Скриншот", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
+        /// Распознать текст (Windows), перевести (Google) и положить перевод поверх снимка обычными элементами.
+        async void TranslateShot()
+        {
+            if (translating) return;
+            translating = true;
+            translateB.Label = "Перевожу…"; translateB.Invalidate();
+            string error = null;
+            List<Annotation> items = null;
+            try
+            {
+                // Рисунки остаются на картинке: то, что пользователь закрасил, не распознается и в Google не уйдёт
+                using (var shot = canvas.RenderImage(a => a.Kind != Kind.Text))
+                {
+                    var pixels = Ocr.Read(canvas.Image);
+                    var home = HomeLanguage;
+                    items = await Task.Run(() => ImageTranslator.Build(Ocr.Recognize(shot, imgScale), pixels, home, GoogleTranslate.Translate));
+                }
+            }
+            catch (TranslateException ex) { error = ex.Message; }
+            catch (Exception ex) { error = "Не удалось перевести: " + ex.Message; }
+            if (IsDisposed) return;   // окно закрыли, не дождавшись
+            translating = false;
+            translateB.Label = "Перевести"; translateB.Invalidate();
+            if (error != null) Warn(error); else editor.SetTranslations(items);
+        }
+
+        /// Снимок — в буфер, в браузере открывается перевод картинок. Окно остаётся открытым.
+        void OpenGoogle()
+        {
+            try
+            {
+                using (var bmp = canvas.RenderImage(a => !a.Cover.HasValue)) PutOnClipboard(bmp);
+                System.Diagnostics.Process.Start(GoogleTranslate.ImagesPage(HomeLanguage))?.Dispose();
+            }
+            catch (Exception ex) { Warn("Не удалось открыть Google Переводчик: " + ex.Message); }
+        }
+
+        static void PutOnClipboard(Bitmap bmp)
+        {
+            var data = new DataObject();
+            data.SetData(DataFormats.Bitmap, true, bmp);
+            var png = new MemoryStream();
+            bmp.Save(png, ImageFormat.Png);
+            data.SetData("PNG", false, png);
+            Clipboard.SetDataObject(data, true, 5, 100);
+        }
+
         void CopyAndClose()
         {
             try
             {
-                using (var bmp = canvas.RenderImage())
-                {
-                    var data = new DataObject();
-                    data.SetData(DataFormats.Bitmap, true, bmp);
-                    var png = new MemoryStream();
-                    bmp.Save(png, ImageFormat.Png);
-                    data.SetData("PNG", false, png);
-                    Clipboard.SetDataObject(data, true, 5, 100);
-                }
+                using (var bmp = canvas.RenderImage()) PutOnClipboard(bmp);
             }
             catch (Exception ex)
             {

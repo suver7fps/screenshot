@@ -289,8 +289,8 @@ namespace Shot
         static void DrawText(Graphics g, Annotation a)
         {
             var frame = a.TextFrame;
-            var fill = a.TextStyle.Fill();
-            float pad = fill.HasValue ? Annotation.Padding(a.FontSize) : 0;
+            var fill = a.Fill;
+            float pad = a.Pad;
             if (fill.HasValue)
                 using (var p = RoundRect(frame, pad))
                 using (var b = new SolidBrush(fill.Value)) g.FillPath(b, p);
@@ -450,6 +450,30 @@ namespace Shot
                 using (var p1 = Render.RoundRect(new RectangleF(back.X, back.Y, 10 * k, 11.5f * k), 2 * k)) g.DrawPath(pen, p1);
                 using (var p2 = Render.RoundRect(new RectangleF(front.X, front.Y, 10 * k, 11.5f * k), 2 * k))
                 using (var br = new SolidBrush(bg)) { g.FillPath(br, p2); g.DrawPath(pen, p2); }
+            }
+        }
+
+        /// Две буквы и стрелка между ними: перевод.
+        public static void Translate(Graphics g, RectangleF b, Color c, Color bg)
+        {
+            float k = K(b);
+            Letters(g, new RectangleF(b.X - 5 * k, b.Y - 3.5f * k, b.Width, b.Height), "A", 11, c);
+            Letters(g, new RectangleF(b.X + 5 * k, b.Y + 3.5f * k, b.Width, b.Height), "Я", 11, c);
+            using (var pen = P(b, c, 1.3f))
+            {
+                g.DrawLines(pen, new[] { L(b, 12, 3.5f), L(b, 16, 3.5f), L(b, 16, 7) });
+                g.DrawLines(pen, new[] { L(b, 8, 16.5f), L(b, 4, 16.5f), L(b, 4, 13) });
+            }
+        }
+
+        /// Квадрат со стрелкой наружу: откроется браузер.
+        public static void External(Graphics g, RectangleF b, Color c, Color bg)
+        {
+            using (var pen = P(b, c, 1.5f))
+            {
+                g.DrawLines(pen, new[] { L(b, 8.5f, 4.5f), L(b, 3.5f, 4.5f), L(b, 3.5f, 16.5f), L(b, 15.5f, 16.5f), L(b, 15.5f, 11.5f) });
+                g.DrawLine(pen, L(b, 9, 11), L(b, 16.5f, 3.5f));
+                g.DrawLines(pen, new[] { L(b, 12, 3.5f), L(b, 16.5f, 3.5f), L(b, 16.5f, 8) });
             }
         }
 

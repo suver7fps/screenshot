@@ -23,7 +23,102 @@ static class Program
     static PointF P(float x, float y) => new PointF(x, y);
     static bool Near(float a, float b, float eps = 0.5f) => Math.Abs(a - b) < eps;
 
-    static int Main()
+    static OcrWord W(string t, float x, float y, float w, float h) => new OcrWord(t, new RectangleF(x, y, w, h));
+
+    static void TranslateTests(bool live)
+    {
+        // Строки → подписи и абзацы
+        var menu = TextLayout.SplitLine(new[] { W("File", 10, 10, 30, 14), W("Edit", 80, 10, 30, 14), W("Save", 150, 10, 34, 14), W("as", 189, 14, 14, 10) });
+        Check(menu.Count == 3 && menu[2].Text == "Save as", "пункты меню не склеиваются, слова одного пункта — да");
+        var noon = TextLayout.SplitLine(new[] { W("on", 0, 100, 20, 10.2f) })[0]; var high = TextLayout.SplitLine(new[] { W("Hi", 0, 95.8f, 20, 14.4f) })[0];
+        Check(Near(noon.FontSize, 20) && Near(high.FontSize, 20) && Near(noon.Baseline, high.Baseline), "кегль и базовая линия не зависят от букв");
+        List<TextBlock> Lines(params (string t, float x, float y, float w)[] ls) =>
+            ls.SelectMany(l => TextLayout.SplitLine(new[] { W(l.t, l.x, l.y, l.w, 18.4f) })).ToList();   // кегль 20
+        var par = TextLayout.Paragraphs(Lines(("The quick update changes", 20, 100, 300), ("how your files are kept", 20, 128, 290), ("on this computer", 20, 156, 200), ("Cancel jobs", 20, 260, 90)));
+        Check(par.Count == 2 && par[0].Lines == 3 && par[0].Text.EndsWith("kept on this computer"), "строки абзаца склеиваются");
+        var list = TextLayout.Paragraphs(Lines(("Copy", 20, 100, 40), ("Paste everything", 20, 128, 160), ("Settings page", 20, 156, 130)));
+        Check(list.Count == 3, "короткие пункты списка остаются отдельными");
+
+        // Выбор распознавателя
+        Check(OcrChoice.Quality("Настройки проекта") == 1 && OcrChoice.Quality("HacTPOMKM npoeKTa") == 0 && OcrChoice.Quality("Save iPhone") > 0.3f, "мусор отличается от слов");
+        var en = Lines(("Project settings", 20, 100, 160), ("HacTpoYlKM npoeKTa", 20, 200, 180));
+        var ru = Lines(("Рrоjесt sеttings", 20, 100, 160), ("Настройки проекта", 20, 200, 180));
+        var merged = OcrChoice.Merge(new List<List<TextBlock>> { en, ru }).Select(b => b.Text).OrderBy(t => t).ToList();
+        Check(merged.Count == 2 && merged[0] == "Project settings" && merged[1] == "Настройки проекта", "каждая строка берётся у своего распознавателя");
+
+        // Цвета
+        var data = new byte[600 * 400 * 4];
+        void Fill(int x0, int y0, int x1, int y1, Color k)
+        {
+            for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++)
+            { int i = (y * 600 + x) * 4; data[i] = k.B; data[i + 1] = k.G; data[i + 2] = k.R; data[i + 3] = 255; }
+        }
+        var navy = Color.FromArgb(30, 36, 50);
+        Fill(0, 0, 600, 400, navy);
+        for (int x = 22; x < 100; x += 6) Fill(x, 102, x + 3, 114, Color.White);
+        Fill(300, 0, 600, 400, Color.Red);
+        var px = new Pixels(600, 400, data);
+        var label = Lines(("Save changes", 20, 100, 82))[0];
+        px.Colors(label.Rect, out var bg, out var fg);
+        Check(bg.ToArgb() == navy.ToArgb() && fg.R > 240 && fg.B > 240, "цвета фона и текста взяты со снимка");
+        float free = px.FreeSpace(label.Rect, bg);
+        Check(free > 150 && free < 200, "свободное место — до другого цвета");
+
+        // Размещение
+        var a = TextLayout.Place(label, "Сохранить", bg, fg, free, 600);
+        Check(a.TextFrame.Contains(label.Rect) && Near(a.FontSize, label.FontSize), "перевод закрывает исходный текст, кегль тот же");
+        var edge = TextLayout.Place(Lines(("Hi", 560, 50, 38))[0], "Очень длинная подпись", bg, fg, 0, 600);
+        Check(edge.TextFrame.Right <= 600.5f && edge.TextFrame.Right >= 598, "перевод не выходит за край снимка");
+        var wrapped = TextLayout.Place(par[0], "Быстрое обновление меняет то, как файлы хранятся на этом компьютере", bg, fg, 0, 600);
+        Check(wrapped.Text.Contains("\n") && wrapped.TextFrame.Contains(par[0].Rect) && wrapped.TextFrame.Width < par[0].Rect.Width + 12, "абзац переносится по ширине");
+
+        // Направление перевода
+        var calls = new List<string>();
+        Func<IList<string>, string, List<Translated>> fake = (ts, to) =>
+        {
+            calls.Add(to + ":" + ts.Count);
+            return ts.Select(t => new Translated { Text = "<" + to + ">" + t, Language = t.Any(ch => ch > 0x400) ? "ru" : "en" }).ToList();
+        };
+        var mixed = Lines(("Save changes", 20, 100, 82), ("Отмена", 20, 200, 60), ("12:45", 20, 300, 40));
+        var res = ImageTranslator.Build(mixed, px, "ru", fake);
+        Check(res.Count == 1 && res[0].Text == "<ru>Save changes" && calls.SequenceEqual(new[] { "ru:2" }), "чужой текст — на язык системы, свой и числа не трогаем");
+        calls.Clear(); res = ImageTranslator.Build(Lines(("Сохранить", 20, 100, 82)), px, "ru", fake);
+        Check(res.Count == 1 && res[0].Text == "<en>Сохранить" && calls.Count == 2, "русский снимок — на английский");
+        res = ImageTranslator.Build(Lines(("Save", 20, 100, 82)), px, "en", fake);
+        Check(res[0].Text == "<ru>Save", "на английской системе английский снимок — на русский");
+        bool none = false; try { ImageTranslator.Build(Lines(("12:45", 20, 100, 82)), px, "ru", fake); } catch (TranslateException) { none = true; }
+        Check(none, "снимок без слов — понятная ошибка");
+        Check(ImageTranslator.GoogleCode("ru-RU") == "ru" && ImageTranslator.GoogleCode("zh-TW") == "zh-TW" && ImageTranslator.GoogleCode("nb-NO") == "no", "коды языков Google");
+
+        // Ответ Google
+        var p = GoogleTranslate.Parse("[[\"\\u003cb\\u003e «Да»\\n\\\"x\\\"\",\"en\"], [\"Отмена\",\"ru\"]]");
+        Check(p.Count == 2 && p[0].Text == "<b> «Да»\n\"x\"" && p[1].Language == "ru", "ответ Google разбирается");
+        bool bad = false; try { GoogleTranslate.Parse("<html>"); } catch (TranslateException) { bad = true; }
+        Check(bad, "неожиданный ответ — понятная ошибка");
+
+        // Перевод в редакторе
+        var ed = new Editor(new SizeF(600, 400), 1);
+        ed.AddForTest(new Annotation { Kind = Kind.Arrow, Color = Color.Red, Width = 4, Points = { P(10, 10), P(90, 90) } });
+        ed.SetTranslations(new[] { a.Clone() }); ed.SetTranslations(new[] { a.Clone() });
+        Check(ed.Annotations.Count == 2 && ed.Annotations[0].Cover.HasValue, "перевод под рисунками, повторный заменяет прежний");
+        ed.SelectForTest(0); var h = ed.Annotations[0].Handles;
+        ed.MouseDown(h[2]); ed.MouseDrag(P(h[0].X + (h[2].X - h[0].X) * 2, h[0].Y + (h[2].Y - h[0].Y) * 2)); ed.MouseUp();
+        Check(Near(ed.Annotations[0].FontSize, a.FontSize * 2) && Near(ed.Annotations[0].CoverSize.Width, a.CoverSize.Width * 2, 1), "подложка растягивается вместе с текстом");
+        ed.Undo();
+        ed.MouseDown(P(30, 108), 2); ed.TypeText("Записать"); ed.KeyDown(EditorKey.Escape);
+        Check(ed.Annotations[0].Text == "Записать" && ed.Annotations[0].Cover.HasValue && ed.Annotations[0].CoverSize == a.CoverSize, "правка сохраняет подложку перевода");
+        ed.Tool = Tool.TextDark;
+        Check(!ed.Annotations[0].Cover.HasValue && ed.Annotations[0].TextStyle == TextStyle.Dark, "иконка подложки меняет вид перевода");
+        ed.Undo(); ed.Undo(); ed.Undo(); ed.Undo();
+        Check(ed.Annotations.Count == 1, "перевод отменяется");
+
+        if (!live) return;
+        var g = GoogleTranslate.Translate(new[] { "Save changes", "It's <b>bold</b> & \"new\" 100%+1", "Отмена" }.Concat(Enumerable.Repeat("Open file", 120)).ToList(), "ru");
+        Console.WriteLine($"     {g[0].Text} | {g[1].Text} | {g[2].Text} | {g[122].Text}");
+        Check(g.Count == 123 && g[0].Text.StartsWith("Сохранить") && g[0].Language == "en" && g[2].Language == "ru" && g[1].Text.Contains("100%+1"), "живой запрос к Google");
+    }
+
+    static int Main(string[] args)
     {
         TextMetrics.Measurer = new FakeMeasurer();
         var c = new Editor(new SizeF(1600, 1000), 2);
@@ -188,6 +283,8 @@ static class Program
         Check(ColorModel.Compound(gray).All(x => x == gray), "серый — без гармонии");
         ColorModel.ToHsv(ColorModel.Hsv(0.6f, 0.8f, 0.9f), out var hh, out var ss, out var vv);
         Check(Near(hh, 0.6f, 0.01f) && Near(ss, 0.8f, 0.01f) && Near(vv, 0.9f, 0.01f), "HSV туда и обратно");
+
+        TranslateTests(args.Contains("--live"));
 
         Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
         return failures == 0 ? 0 : 1;
