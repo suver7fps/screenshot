@@ -17,12 +17,12 @@ struct TextBlock {
 }
 
 enum TranslateError: LocalizedError {
-    case noText, unknownLanguage, unsupported(String)
+    case noText, noEnglish, unsupported(String)
     var errorDescription: String? {
         switch self {
         case .noText: return "На снимке не нашлось текста."
-        case .unknownLanguage: return "Не удалось определить язык текста."
-        case .unsupported(let l): return "macOS не умеет переводить этот язык: \(l)."
+        case .noEnglish: return "На снимке не нашлось английского текста. Программа переводит только с английского."
+        case .unsupported(let l): return "macOS не умеет переводить с английского на этот язык: \(l)."
         }
     }
 }
@@ -38,15 +38,45 @@ enum TextLayout {
                     && gap > -0.5 * h && gap < 0.6 * h
                     && abs(l.rect.minX - b.block.rect.minX) < h
                     && b.last.width > 0.75 * max(b.block.rect.width, l.rect.width)   // строка дошла до края — значит, перенос
+                    && !(l.text.first?.isLowercase != true && words(l.text) <= 3 && words(b.block.text) <= 3)   // пункты списка, ячейки таблицы
             }
             if let i {
-                out[i].block.text += " " + l.text
+                out[i].block.text = join(out[i].block.text, l.text)
                 out[i].block.rect = out[i].block.rect.union(l.rect)
                 out[i].block.lines += 1
                 out[i].last = l.rect
             } else { out.append((l, l.rect)) }
         }
         return out.map(\.block)
+    }
+
+    private static func words(_ s: String) -> Int { s.split(separator: " ").count }
+
+    /// Перенос по дефису: «кто-» + «нибудь» → «кто-нибудь».
+    private static func join(_ a: String, _ b: String) -> String {
+        a.hasSuffix("-") && a.dropLast().last?.isLetter == true && b.first?.isLowercase == true ? a + b : a + " " + b
+    }
+
+    /// Весь текст снимка для копирования: абзацы сверху вниз, а то, что стоит в одной строке (таблица, меню), — через табуляцию.
+    static func plainText(_ lines: [TextBlock]) -> String {
+        var rows: [[TextBlock]] = []
+        for b in paragraphs(lines).sorted(by: { $0.rect.minY < $1.rect.minY }) {
+            if b.lines == 1, let i = rows.lastIndex(where: { row in
+                row[0].lines == 1 && abs(row[0].rect.midY - b.rect.midY) < 0.5 * min(row[0].lineHeight, b.lineHeight)
+            }) { rows[i].append(b) } else { rows.append([b]) }
+        }
+        var out = ""
+        for (n, row) in rows.enumerated() {
+            // длинные абзацы отделяем пустой строкой
+            if n > 0 { out += row[0].lines > 1 || rows[n - 1][0].lines > 1 ? "\n\n" : "\n" }
+            var last: TextBlock?
+            for b in row.sorted(by: { $0.rect.minX < $1.rect.minX }) {
+                if let l = last { out += b.rect.minX - l.rect.maxX > 1.5 * b.lineHeight ? "\t" : " " }
+                out += b.text
+                last = b
+            }
+        }
+        return out.replacingOccurrences(of: "Nº", with: "№").replacingOccurrences(of: "N°", with: "№")
     }
 
     static func size(_ s: String, _ font: CGFloat) -> CGSize {
@@ -93,34 +123,26 @@ enum TextLayout {
 enum LanguageChoice {
     static func code(_ s: String) -> String { String(s.prefix { $0 != "-" && $0 != "_" }) }
 
-    static func detect(_ s: String) -> String? {
+    /// Похоже ли на английский. Порог низкий: в подписях интерфейса много имён и терминов, и распознаватель в них сомневается.
+    static func isEnglish(_ s: String) -> Bool {
         let r = NLLanguageRecognizer()
         r.processString(s)
-        return r.dominantLanguage?.rawValue
+        return r.dominantLanguage == .english || (r.languageHypotheses(withMaximum: 5)[.english] ?? 0) >= 0.2
     }
 
-    /// Чужой текст переводится на язык системы; если весь снимок уже на нём — на английский.
-    /// Абзацы не на исходном языке не трогаем.
+    /// Переводится только английский текст — на язык системы (на английской системе — на русский).
+    /// Абзацы на других языках не трогаем; nil — английского текста нет.
     static func plan(_ blocks: [TextBlock], home: String) -> (source: String, target: String, blocks: [TextBlock])? {
-        let worded = blocks.filter { $0.text.contains(where: \.isLetter) }
-        guard !worded.isEmpty else { return nil }
-        let whole = detect(worded.map(\.text).joined(separator: "\n"))
-        // Короткие подписи определяются ненадёжно — для них берём алфавит, а для остальных слово за распознавателем
-        func isHome(_ b: TextBlock) -> Bool {
-            if ["ru", "uk", "bg"].contains(code(home)) {
-                let letters = b.text.unicodeScalars.filter { $0.properties.isAlphabetic }
-                return letters.filter { (0x400...0x52F).contains($0.value) }.count * 2 > letters.count
-            }
-            return code((b.text.count < 20 ? whole : detect(b.text)) ?? "") == code(home)
+        let latin = blocks.filter { b in
+            let letters = b.text.unicodeScalars.filter { $0.properties.isAlphabetic }
+            return letters.filter { $0.value < 0x250 }.count * 2 > letters.count
         }
-        let foreign = worded.filter { !isHome($0) }
-        let weight = { (bs: [TextBlock]) in bs.reduce(0) { $0 + $1.text.count } }
-        if weight(foreign) * 5 >= weight(worded), !foreign.isEmpty {
-            guard let src = detect(foreign.map(\.text).joined(separator: "\n")) else { return nil }
-            // латиница, которую распознаватель принял за язык системы, — скорее всего английский
-            return (code(src) == code(home) ? "en" : src, home, foreign)
-        }
-        return (home, code(home) == "en" ? "ru" : "en", worded.filter(isHome))
+        // Язык коротких подписей определяется ненадёжно — о них судим по длинным абзацам, а если их нет — по всем подписям вместе
+        let long = latin.filter { $0.text.count >= 20 }, longEnglish = long.filter { isEnglish($0.text) }
+        let whole = latin.map(\.text).joined(separator: "\n")
+        let shortEnglish = long.isEmpty ? whole.count < 20 || isEnglish(whole) : !longEnglish.isEmpty
+        let english = latin.filter { $0.text.count < 20 ? shortEnglish : isEnglish($0.text) }
+        return english.isEmpty ? nil : ("en", code(home) == "en" ? "ru" : home, english)
     }
 }
 
@@ -191,11 +213,16 @@ final class PixelSampler {
 
 // MARK: - Распознавание
 
-func recognizeText(_ image: CGImage) throws -> [TextBlock] {
+/// Русский — основной язык, английский нужен для названий и терминов внутри русского текста.
+let russianText = ["ru-RU", "en-US"]
+
+/// languages: nil — язык определяется сам.
+func recognizeText(_ image: CGImage, languages: [String]? = nil) throws -> [TextBlock] {
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.usesLanguageCorrection = true
-    req.automaticallyDetectsLanguage = true
+    req.automaticallyDetectsLanguage = languages == nil
+    if let languages { req.recognitionLanguages = languages }
     try VNImageRequestHandler(cgImage: image).perform([req])
     let w = CGFloat(image.width), h = CGFloat(image.height)
     return (req.results ?? []).compactMap { o in
@@ -207,15 +234,15 @@ func recognizeText(_ image: CGImage) throws -> [TextBlock] {
 }
 
 /// После установки или обновления macOS около минуты готовит модель распознавания под нейропроцессор.
-/// Запускаем это заранее, при открытии первого редактора, чтобы «Перевести» срабатывала быстро.
+/// Запускаем это заранее, при открытии первого редактора, чтобы «Перевести» и «Текст» срабатывали быстро.
 let warmUpRecognition: Void = {
     DispatchQueue.global(qos: .utility).async {
         let c = CGContext(data: nil, width: 300, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         c.setFillColor(CGColor(gray: 1, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: 300, height: 80))
         NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
-        ("Hello" as NSString).draw(at: NSPoint(x: 20, y: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 32)])
-        if let img = c.makeImage() { _ = try? recognizeText(img) }
+        ("Hello, привет" as NSString).draw(at: NSPoint(x: 20, y: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 32)])
+        if let img = c.makeImage() { _ = try? recognizeText(img); _ = try? recognizeText(img, languages: russianText) }
     }
 }()
 
@@ -260,14 +287,14 @@ final class ImageTranslator {
         }
         guard blocks.contains(where: { $0.text.contains(where: \.isLetter) }) else { finish(.failure(TranslateError.noText)); return }
         let home = LanguageChoice.code(Locale.preferredLanguages.first ?? "ru")
-        guard let plan = LanguageChoice.plan(blocks, home: home) else { finish(.failure(TranslateError.unknownLanguage)); return }
+        guard let plan = LanguageChoice.plan(blocks, home: home) else { finish(.failure(TranslateError.noEnglish)); return }
         let source = Locale.Language(identifier: plan.source), target = Locale.Language(identifier: plan.target)
 
         Task { @MainActor [weak self] in
             let status = await LanguageAvailability().status(from: source, to: target)
             guard let self, self.done != nil else { return }
             if status == .unsupported {
-                let name = Locale(identifier: "ru").localizedString(forIdentifier: plan.source) ?? plan.source
+                let name = Locale(identifier: "ru").localizedString(forIdentifier: plan.target) ?? plan.target
                 self.finish(.failure(TranslateError.unsupported(name))); return
             }
             // Сессию с запросом на загрузку языков система выдаёт только через SwiftUI — держим невидимый вид в окне
@@ -352,8 +379,13 @@ func translateTest(_ out: String) -> Never {
     check(plan?.source == "en" && plan?.target == "ru", "английский текст переводится на русский")
     check(plan?.blocks.contains { $0.text.contains("русски") } == false, "русский текст на снимке не трогается")
     func block(_ s: String) -> TextBlock { TextBlock(text: s, rect: CGRect(x: 0, y: 0, width: 100, height: 20), lineHeight: 20) }
-    let ru = LanguageChoice.plan([block("Настройки проекта и файлов"), block("Отмена")], home: "ru")
-    check(ru?.source == "ru" && ru?.target == "en" && ru?.blocks.count == 2, "русский снимок переводится на английский")
+    check(LanguageChoice.plan([block("Настройки проекта и файлов"), block("Отмена")], home: "ru") == nil, "русский снимок не переводится")
+    check(LanguageChoice.plan([block("Die Einstellungen wurden gespeichert und sind sofort wirksam"), block("Abbrechen")], home: "ru") == nil,
+          "немецкий снимок не переводится")
+    let mixed = LanguageChoice.plan([block("Your changes were saved and are available now"), block("Open file"),
+                                     block("Les modifications ont été enregistrées avec succès")], home: "ru")
+    check(mixed?.blocks.map(\.text) == ["Your changes were saved and are available now", "Open file"], "из смешанного снимка берётся только английский")
+    check(LanguageChoice.plan([block("OK"), block("Настройки")], home: "ru")?.blocks.count == 1, "короткая английская подпись переводится")
     check(LanguageChoice.plan([block("123 — 45%")], home: "ru") == nil, "одни цифры не переводятся")
 
     let dict = ["Project": "Настройки проекта", "The": "Быстрое обновление меняет способ хранения ваших файлов на этом компьютере. Существующие документы остаются на месте, и вы можете в любой момент вернуться к предыдущей версии.",
@@ -367,6 +399,28 @@ func translateTest(_ out: String) -> Never {
     check(zip(used, items).allSatisfy { $1.textFrame.insetBy(dx: -1, dy: -1).contains($0.rect) }, "перевод закрывает исходный текст")
     check(items.first { $0.text.hasPrefix("Сохранить") }.map { $0.fontSize > 24 } == true, "подпись растёт вправо, а не мельчает")
     check(items.allSatisfy { $0.textFrame.maxX <= CGFloat(W) }, "перевод не выходит за край снимка")
+
+    // Кнопка «Текст»: русский абзац с переносом, таблица, список, мелкий текст
+    ctx.saveGState()
+    NSColor.white.setFill(); NSRect(x: 0, y: 0, width: W, height: H).fill()
+    for (i, l) in ["Обновление меняет способ хранения файлов на этом",
+                   "компьютере. Документы останутся на месте, а кто-",
+                   "нибудь из коллег сможет открыть их в Google Docs."].enumerated() { put(l, 40, 40 + CGFloat(i) * 36, 26, .black) }
+    for (s, x, y) in [("Имя", 40, 200), ("Размер", 400, 200), ("Отчёт за март", 40, 245), ("12,5 МБ", 400, 245)] as [(String, CGFloat, CGFloat)] {
+        put(s, x, y, 26, .black)
+    }
+    put("Сохранить", 40, 340, 24, .black); put("Отменить", 40, 374, 24, .black)
+    put("подъезд № 7, ёлка, щётка", 40, 460, 18, .darkGray)
+    ctx.restoreGState()
+    let plain = TextLayout.plainText((try? recognizeText(ctx.makeImage()!, languages: russianText)) ?? [])
+    print(plain.split(separator: "\n", omittingEmptySubsequences: false).map { "     | " + $0 }.joined(separator: "\n"))
+    let rows = plain.components(separatedBy: "\n")
+    check(rows.first == "Обновление меняет способ хранения файлов на этом компьютере. Документы останутся на месте, а кто-нибудь из коллег сможет открыть их в Google Docs.",
+          "русский абзац распознаётся и собирается в одну строку")
+    check(rows.contains("Имя\tРазмер") && rows.contains("Отчёт за март\t12,5 МБ"), "строки таблицы — через табуляцию")
+    check(rows.contains("Сохранить") && rows.contains("Отменить"), "пункты списка остаются отдельными")
+    check(rows.last == "подъезд № 7, ёлка, щётка", "мелкий текст, «ё» и «№»")
+    check(TextLayout.plainText([]).isEmpty, "без текста — пусто")
 
     let c = CanvasView(cgImage: img, scale: 2)
     c.addForTest(Annotation(kind: .arrow, color: .red, width: 8, points: [CGPoint(x: 900, y: 600), CGPoint(x: 900, y: 400)]))

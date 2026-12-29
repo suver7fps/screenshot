@@ -504,14 +504,29 @@ extension Annotation {
 // MARK: - Холст редактора
 
 final class CanvasView: NSView, NSTextViewDelegate {
-    let cgImage: CGImage
-    let image: NSImage
-    let pixelSize: CGSize
+    /// Снимок меняется только обрезкой (и её отменой).
+    private(set) var cgImage: CGImage {
+        didSet {
+            guard cgImage !== oldValue else { return }
+            image = NSImage(cgImage: cgImage, size: pixelSize)
+            needsDisplay = true
+            onImageChange?()
+        }
+    }
+    private var image: NSImage
+    var pixelSize: CGSize { CGSize(width: cgImage.width, height: cgImage.height) }
+    var onImageChange: (() -> Void)?
     let imgScale: CGFloat               // пикселей снимка на одну экранную точку
 
+    /// Шаг истории: элементы вместе со снимком, чтобы обрезка отменялась наравне с рисованием.
+    private struct State { var image: CGImage; var annotations: [Annotation] }
+    private var state: State {
+        get { State(image: cgImage, annotations: annotations) }
+        set { annotations = newValue.annotations; cgImage = newValue.image }
+    }
     private(set) var annotations: [Annotation] = []
-    private var undoStack: [[Annotation]] = []
-    private var redoStack: [[Annotation]] = []
+    private var undoStack: [State] = []
+    private var redoStack: [State] = []
     private var current: Annotation?
 
     /// Выделенный элемент: его можно двигать, тянуть за ручки, менять ему цвет и размер, удалить.
@@ -530,6 +545,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     /// этот текст переводится в выбранный вид: без фона, на светлой или на тёмной подложке.
     var tool: Tool = .pen {
         didSet {
+            applyCrop()
             if tool.isText, isEditingText {
                 textStyle = tool.textStyle
                 textCover = nil; textCoverSize = .zero
@@ -598,8 +614,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     init(cgImage: CGImage, scale: CGFloat) {
         self.cgImage = cgImage
-        self.pixelSize = CGSize(width: cgImage.width, height: cgImage.height)
-        self.image = NSImage(cgImage: cgImage, size: pixelSize)
+        self.image = NSImage(cgImage: cgImage, size: CGSize(width: cgImage.width, height: cgImage.height))
         self.imgScale = scale
         super.init(frame: .zero)
     }
@@ -703,7 +718,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
         drawContent()
         NSGraphicsContext.restoreGraphicsState()
 
-        drawSelection()
+        if cropRect != nil { drawCrop() } else { drawSelection() }
     }
 
     /// Рамка и ручки выделенного элемента (только на экране, в файл не попадают).
@@ -740,6 +755,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     /// Итоговое изображение в полном разрешении снимка.
     func renderCGImage() -> CGImage? {
         commitText()
+        applyCrop()     // рамка обрезки на экране — значит, в файл идёт то, что в ней
         let w = cgImage.width, h = cgImage.height
         let info = CGImageAlphaInfo.premultipliedLast.rawValue
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -784,6 +800,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     private func updateCursor(_ event: NSEvent) {
         let vp = convert(event.locationInWindow, from: nil)
         let p = toImage(vp)
+        if cropRect != nil { cropCursor(vp).set(); return }
         if handleAt(p) != nil { NSCursor.crosshair.set() }
         else if elementAt(p) != nil { NSCursor.openHand.set() }
         else if imageRect.contains(vp) { (tool.isText ? NSCursor.iBeam : NSCursor.crosshair).set() }
@@ -795,6 +812,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     override func mouseDown(with event: NSEvent) {
         if isEditingText { commitText(); return }
         window?.makeFirstResponder(self)
+        if cropRect != nil { cropMouseDown(event); return }
         let p = toImage(convert(event.locationInWindow, from: nil))
         dragSnapshotTaken = false
 
@@ -831,6 +849,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if cropRect != nil { cropMouseDragged(event); return }
         let p = toImage(convert(event.locationInWindow, from: nil))
         switch drag {
         case .none:
@@ -875,6 +894,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if cropRect != nil { cropDrag = .none; updateCursor(event); return }
         defer { drag = .none; needsDisplay = true }
         switch drag {
         case .draw:
@@ -916,6 +936,14 @@ final class CanvasView: NSView, NSTextViewDelegate {
     // MARK: Клавиатура
 
     override func keyDown(with event: NSEvent) {
+        if cropRect != nil {
+            switch Int(event.keyCode) {
+            case kVK_Escape: cancelCrop()
+            case kVK_Return, kVK_ANSI_KeypadEnter: applyCrop()
+            default: super.keyDown(with: event)
+            }
+            return
+        }
         switch Int(event.keyCode) {
         case kVK_Escape:
             if selected != nil { selected = nil } else { window?.performClose(nil) }
@@ -954,7 +982,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     // MARK: История (снимки состояния: отменяются и рисование, и перемещения, и правки)
 
     private func pushUndo() {
-        undoStack.append(annotations)
+        undoStack.append(state)
         if undoStack.count > 300 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
@@ -971,6 +999,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     /// заменяя прежний перевод, если он был.
     func setTranslations(_ items: [Annotation]) {
         commitText()
+        applyCrop()
         pushUndo()
         annotations = items + annotations.filter { $0.cover == nil }
         selected = nil
@@ -979,20 +1008,162 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     func undo() {
         if isEditingText { cancelText(); return }
+        if cropRect != nil { cancelCrop(); return }
         guard let prev = undoStack.popLast() else { NSSound.beep(); return }
-        redoStack.append(annotations)
-        annotations = prev
+        redoStack.append(state)
+        state = prev
         selected = nil
         needsDisplay = true
     }
 
     func redo() {
         commitText()
+        cancelCrop()
         guard let next = redoStack.popLast() else { NSSound.beep(); return }
-        undoStack.append(annotations)
-        annotations = next
+        undoStack.append(state)
+        state = next
         selected = nil
         needsDisplay = true
+    }
+
+    // MARK: Обрезка
+
+    /// Рамка обрезки в пикселях снимка; nil — обычный режим.
+    private(set) var cropRect: CGRect? {
+        didSet {
+            needsDisplay = true
+            if (cropRect == nil) != (oldValue == nil) { onCropModeChange?() }
+        }
+    }
+    var onCropModeChange: (() -> Void)?
+    var isCropping: Bool { cropRect != nil }
+
+    /// Что тянут: край или угол (-1/0/1 по осям), всю рамку или новую рамку с нуля.
+    private enum CropDrag { case none, edge(Int, Int), move(CGPoint), new(CGPoint) }
+    private var cropDrag: CropDrag = .none
+    private var cropOrigin: CGRect = .zero      // рамка в начале перетаскивания
+
+    private var fullRect: CGRect { CGRect(origin: .zero, size: pixelSize) }
+    private var minCropSide: CGFloat { min(16, pixelSize.width, pixelSize.height) }
+
+    func beginCrop() {
+        guard cropRect == nil else { return }
+        commitText()
+        current = nil; drag = .none
+        selected = nil
+        cropDrag = .none
+        cropRect = fullRect
+        window?.makeFirstResponder(self)
+    }
+
+    func cancelCrop() { cropDrag = .none; if cropRect != nil { cropRect = nil } }
+
+    /// Обрезать по рамке одним шагом отмены. Рамка во весь снимок просто закрывает режим.
+    func applyCrop() {
+        guard let r = cropRect?.integral.intersection(fullRect) else { return }
+        cancelCrop()
+        guard r != fullRect, r.width >= 1, r.height >= 1, let cut = cgImage.cropping(to: r) else { return }
+        pushUndo()
+        // элементы, целиком оставшиеся за рамкой, убираем: их не было бы видно, но они ловили бы щелчки
+        let kept = annotations.filter { $0.bounds.intersects(r) }.map { a -> Annotation in
+            var a = a
+            a.offset(-r.minX, -r.minY)
+            return a
+        }
+        state = State(image: cut, annotations: kept)
+        selected = nil
+    }
+
+    private func viewRect(_ r: CGRect) -> CGRect {
+        CGRect(origin: toView(r.origin), size: CGSize(width: r.width * viewScale, height: r.height * viewScale))
+    }
+
+    /// Край или угол рамки под курсором.
+    private func cropEdge(at vp: CGPoint) -> (Int, Int)? {
+        guard let c = cropRect else { return nil }
+        let r = viewRect(c), tol: CGFloat = 8
+        guard r.insetBy(dx: -tol, dy: -tol).contains(vp) else { return nil }
+        func side(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> Int {
+            let a = abs(v - lo), b = abs(v - hi)
+            return min(a, b) > tol ? 0 : a < b ? -1 : 1
+        }
+        let e = (side(vp.x, r.minX, r.maxX), side(vp.y, r.minY, r.maxY))
+        return e == (0, 0) ? nil : e
+    }
+
+    private func cropCursor(_ vp: CGPoint) -> NSCursor {
+        if let (x, y) = cropEdge(at: vp) {
+            if #available(macOS 15, *) {
+                let pos: NSCursor.FrameResizePosition =
+                    x == 0 ? (y < 0 ? .top : .bottom)
+                    : y == 0 ? (x < 0 ? .left : .right)
+                    : x < 0 ? (y < 0 ? .topLeft : .bottomLeft) : (y < 0 ? .topRight : .bottomRight)
+                return .frameResize(position: pos, directions: .all)
+            }
+            return y == 0 ? .resizeLeftRight : x == 0 ? .resizeUpDown : .crosshair
+        }
+        if let c = cropRect, c != fullRect, viewRect(c).contains(vp) { return .openHand }
+        return .crosshair
+    }
+
+    private func clampToImage(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(p.x, 0), pixelSize.width).rounded(), y: min(max(p.y, 0), pixelSize.height).rounded())
+    }
+
+    private func cropMouseDown(_ event: NSEvent) {
+        guard let c = cropRect else { return }
+        let vp = convert(event.locationInWindow, from: nil), p = toImage(vp)
+        cropOrigin = c
+        if let (x, y) = cropEdge(at: vp) { cropDrag = .edge(x, y) }
+        else if c.contains(p), event.clickCount >= 2 { applyCrop() }
+        else if c != fullRect, c.contains(p) { cropDrag = .move(p); NSCursor.closedHand.set() }
+        else { cropDrag = .new(clampToImage(p)) }       // вся картинка или место за рамкой — рисуем рамку заново
+    }
+
+    private func cropMouseDragged(_ event: NSEvent) {
+        let raw = toImage(convert(event.locationInWindow, from: nil)), p = clampToImage(raw), o = cropOrigin, m = minCropSide
+        switch cropDrag {
+        case .none:
+            return
+        case .edge(let x, let y):
+            let x0 = x < 0 ? min(p.x, o.maxX - m) : o.minX, x1 = x > 0 ? max(p.x, o.minX + m) : o.maxX
+            let y0 = y < 0 ? min(p.y, o.maxY - m) : o.minY, y1 = y > 0 ? max(p.y, o.minY + m) : o.maxY
+            cropRect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        case .move(let from):
+            let x = min(max(o.minX + (raw.x - from.x).rounded(), 0), pixelSize.width - o.width)
+            let y = min(max(o.minY + (raw.y - from.y).rounded(), 0), pixelSize.height - o.height)
+            cropRect = CGRect(x: x, y: y, width: o.width, height: o.height)
+        case .new(let a):
+            let r = CGRect(x: min(a.x, p.x), y: min(a.y, p.y), width: abs(a.x - p.x), height: abs(a.y - p.y))
+            cropRect = r.width >= m && r.height >= m ? r : o    // случайный щелчок рамку не сбивает
+        }
+    }
+
+    /// Затемнение вокруг рамки, ручки и подсказка под снимком (только на экране).
+    private func drawCrop() {
+        guard let c = cropRect else { return }
+        let r = viewRect(c), all = imageRect
+        let dim = NSBezierPath(rect: all)
+        dim.appendRect(r)
+        dim.windingRule = .evenOdd
+        NSColor.black.withAlphaComponent(0.55).setFill(); dim.fill()
+
+        let accent = NSColor.controlAccentColor
+        let border = NSBezierPath(rect: r)
+        border.lineWidth = 1.5
+        accent.setStroke(); border.stroke()
+        for x in [r.minX, r.midX, r.maxX] {
+            for y in [r.minY, r.midY, r.maxY] where !(x == r.midX && y == r.midY) {
+                let h = NSBezierPath(ovalIn: CGRect(x: x - 5, y: y - 5, width: 10, height: 10))
+                NSColor.white.setFill(); h.fill()
+                h.lineWidth = 1.5; accent.setStroke(); h.stroke()
+            }
+        }
+
+        let hint = NSAttributedString(string: "\(Int(c.width)) × \(Int(c.height))   ·   Enter — обрезать   ·   Esc — отмена", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor])
+        let s = hint.size()
+        hint.draw(at: CGPoint(x: (all.midX - s.width / 2).rounded(), y: all.maxY + 8))
     }
 
     // MARK: Текст
@@ -1120,6 +1291,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
     func addForTest(_ a: Annotation) { add(a) }
     func selectForTest(_ i: Int?) { selected = i }
     var selectedForTest: Int? { selected }
+    func cropForTest(_ r: CGRect) { cropRect = r }
 }
 
 // MARK: - Плоская кнопка в стиле «Системных настроек»
@@ -1185,6 +1357,90 @@ class HoverButton: NSButton {
     }
 }
 
+// MARK: - Распознанный текст
+
+/// Содержимое всплывающего окна кнопки «Текст». Текст уже в буфере; здесь его можно прочитать и скопировать часть (⌘C).
+final class TextResultController: NSViewController {
+    private let text: String
+    private let onEscape: () -> Void
+    private let textView = NSTextView()
+    private let status = NSTextField(labelWithString: "Скопировано в буфер обмена")
+
+    init(_ text: String, onEscape: @escaping () -> Void) {
+        self.text = text
+        self.onEscape = onEscape
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    static func copy(_ s: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+    }
+
+    override func loadView() {
+        let width: CGFloat = 440, inset: CGFloat = 14
+        let tabs = NSMutableParagraphStyle()
+        tabs.tabStops = []
+        tabs.defaultTabInterval = 130       // колонки таблиц стоят ровно
+        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: tabs]))
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: inset - 5, height: inset)
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.frame = NSRect(x: 0, y: 0, width: width, height: 10)
+        textView.textContainer?.containerSize = NSSize(width: width - 2 * (inset - 5), height: 1e7)
+        textView.textContainer?.widthTracksTextView = true
+        textView.layoutManager?.ensureLayout(for: textView.textContainer!)
+        let needed = (textView.layoutManager?.usedRect(for: textView.textContainer!).height ?? 0) + 2 * inset
+        let height = min(max(needed, 56), 340)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 44, width: width, height: height))
+        scroll.documentView = textView
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = needed > height
+        scroll.autohidesScrollers = true
+        scroll.autoresizingMask = [.width, .height]
+
+        status.textColor = .secondaryLabelColor
+        status.font = .systemFont(ofSize: 12)
+        status.sizeToFit()
+        status.setFrameOrigin(NSPoint(x: inset, y: (44 - status.frame.height) / 2))
+
+        let again = HoverButton.make(title: " Скопировать всё", image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil),
+                                     tip: "Скопировать весь текст ещё раз") { [weak self] in
+            guard let self else { return }
+            TextResultController.copy(self.text)
+            self.status.stringValue = "Скопировано ещё раз"
+            self.status.sizeToFit()
+        }
+        again.baseTint = .labelColor
+        again.font = .systemFont(ofSize: 13)
+        again.imageHugsTitle = true
+        again.frame = NSRect(x: width - 150 - 8, y: 7, width: 150, height: 30)
+        again.autoresizingMask = [.minXMargin]
+
+        let line = NSBox(frame: NSRect(x: 0, y: 43, width: width, height: 1))
+        line.boxType = .separator
+        line.autoresizingMask = [.width]
+        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height + 44))
+        for v in [scroll, line, status, again] as [NSView] { view.addSubview(v) }
+        preferredContentSize = view.frame.size
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        // Клавиатура — тексту: иначе ⌘C скопировала бы снимок и закрыла редактор
+        view.window?.makeKey()
+        view.window?.makeFirstResponder(textView)
+    }
+
+    override func cancelOperation(_ sender: Any?) { onEscape() }
+}
+
 // MARK: - Окно редактора
 
 final class EditorController: NSObject, NSWindowDelegate {
@@ -1204,20 +1460,36 @@ final class EditorController: NSObject, NSWindowDelegate {
         window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.setFrame(frame, display: false)
-        window.title = "Скриншот — \(cgImage.width)×\(cgImage.height)"
         window.titlebarAppearsTransparent = true
         window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 760, height: 480)
         super.init()
         window.delegate = self
+        updateTitle()
+        canvas.onImageChange = { [weak self] in
+            self?.updateTitle()
+            self?.translator?.cancel()      // распознавался прежний снимок — перевод лёг бы не туда
+            self?.finishText()
+        }
         buildUI()
     }
 
+    private func updateTitle() {
+        window.title = "Скриншот — \(canvas.cgImage.width)×\(canvas.cgImage.height)"
+    }
+
     func show() {
+        // Окно должно появиться на том столе, где сделан снимок, даже поверх чужой полноэкранной программы
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
+        // Программу активируем только теперь: если сделать это раньше, а на другом столе есть её окно, macOS уйдёт туда
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // Дальше это обычное окно: остаётся на своём столе и раскрывается на весь экран
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak window] in window?.collectionBehavior = [.managed, .fullScreenPrimary] }
     }
 
     // MARK: Интерфейс
@@ -1329,12 +1601,14 @@ final class EditorController: NSObject, NSWindowDelegate {
                                  tip: tip, onClick: action)
         b.baseTint = title.isEmpty ? .secondaryLabelColor : .labelColor
         b.font = .systemFont(ofSize: 13, weight: .regular)
+        b.imageHugsTitle = true     // иконка рядом с подписью, а не у края кнопки
         b.widthAnchor.constraint(greaterThanOrEqualToConstant: title.isEmpty ? 34 : 116).isActive = true
         b.heightAnchor.constraint(equalToConstant: 30).isActive = true
         return b
     }
 
     private var translateButton: HoverButton!
+    private var textButton: HoverButton!
 
     private func buildUI() {
         let tools = choiceGroup(Tool.allCases.map { toolImage($0) }, tips: Tool.allCases.map(\.title),
@@ -1401,11 +1675,21 @@ final class EditorController: NSObject, NSWindowDelegate {
         let save = button("Сохранить", "square.and.arrow.down", "Сохранить PNG в Загрузки/Screenshots и закрыть (⌘S)") {
             [weak self] in self?.saveImage(nil)
         }
-        let translate = button("Перевести", "translate", "Перевести текст на снимке (⌘T). Повторно — перевести заново, ⌘Z — вернуть как было") {
+        let translate = button("Перевести", "translate", "Перевести английский текст на снимке (⌘T). Повторно — перевести заново, ⌘Z — вернуть как было") {
             [weak self] in self?.translateImage(nil)
         }
         translateButton = translate
-        let bottom = NSStackView(views: [undo, redo, spacer, translate, copy, save])
+        let crop = button("Обрезать", "crop", "Обрезать снимок (⌘K). Enter — применить, Esc — отмена") { [weak self] in self?.cropImage(nil) }
+        canvas.onCropModeChange = { [weak self, weak crop] in
+            guard let self, let crop else { return }
+            crop.chosen = self.canvas.isCropping
+            crop.title = self.canvas.isCropping ? " Готово" : " Обрезать"
+        }
+        let text = button("Текст", "text.viewfinder", "Распознать русский текст на снимке и скопировать его в буфер обмена (⌘⇧T)") {
+            [weak self] in self?.recognizeImageText(nil)
+        }
+        textButton = text
+        let bottom = NSStackView(views: [undo, redo, spacer, crop, text, translate, copy, save])
         bottom.orientation = .horizontal
         bottom.spacing = 6
 
@@ -1435,6 +1719,11 @@ final class EditorController: NSObject, NSWindowDelegate {
     @objc func sliderChanged(_ s: NSSlider) { canvas.sizeValue = CGFloat(s.doubleValue) }
     @objc func undoAnnotation(_ sender: Any?) { canvas.undo() }
     @objc func redoAnnotation(_ sender: Any?) { canvas.redo() }
+
+    /// Включает рамку обрезки; повторное нажатие применяет её.
+    @objc func cropImage(_ sender: Any?) {
+        if canvas.isCropping { canvas.applyCrop() } else { canvas.beginCrop() }
+    }
 
     private func pngData() -> Data? {
         guard let cg = canvas.renderCGImage() else { return nil }
@@ -1484,6 +1773,7 @@ final class EditorController: NSObject, NSWindowDelegate {
         guard #available(macOS 15, *) else {
             showTranslateMessage("Перевод доступен в macOS 15 и новее", nil); return
         }
+        canvas.applyCrop()
         let t = ImageTranslator(image: canvas.cgImage)
         translator = t
         translateButton.title = " Перевожу…"
@@ -1505,6 +1795,53 @@ final class EditorController: NSObject, NSWindowDelegate {
         }
     }
 
+    private var textJob = 0             // номер текущего распознавания: результат прежнего снимка отбрасывается
+    private var textPopover: NSPopover?
+
+    /// Распознаёт русский текст, сразу кладёт его в буфер обмена и показывает над кнопкой.
+    @objc func recognizeImageText(_ sender: Any?) {
+        guard textButton.isEnabled else { return }
+        canvas.commitText()
+        canvas.applyCrop()
+        textPopover?.close()
+        textJob += 1
+        let job = textJob, image = canvas.cgImage
+        textButton.title = " Распознаю…"
+        textButton.isEnabled = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.textJob == job, !self.textButton.isEnabled else { return }
+            self.textButton.title = " Готовлю распознавание, около минуты…"
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { TextLayout.plainText(try recognizeText(image, languages: russianText)) }
+            DispatchQueue.main.async {
+                guard let self, self.textJob == job else { return }
+                self.finishText()
+                guard self.window.isVisible else { return }
+                switch result {
+                case .success(let s) where !s.isEmpty: self.showText(s)
+                case .success: self.showTranslateMessage("На снимке не нашлось текста", nil)
+                case .failure(let e): self.showTranslateMessage("Не удалось распознать текст", e.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func finishText() {
+        textJob += 1
+        textButton.title = " Текст"
+        textButton.isEnabled = true
+    }
+
+    private func showText(_ s: String) {
+        TextResultController.copy(s)
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = TextResultController(s) { [weak p] in p?.close() }
+        p.show(relativeTo: textButton.bounds, of: textButton, preferredEdge: .minY)   // кнопка перевёрнута: minY — верхний край
+        textPopover = p
+    }
+
     private func showTranslateMessage(_ title: String, _ text: String?) {
         let a = NSAlert()
         a.messageText = title
@@ -1512,15 +1849,37 @@ final class EditorController: NSObject, NSWindowDelegate {
         a.beginSheetModal(for: window)
     }
 
-    func windowWillClose(_ notification: Notification) { translator?.cancel(); onClose?() }
+    func windowWillClose(_ notification: Notification) { translator?.cancel(); textJob += 1; textPopover?.close(); onClose?() }
 }
 
 // MARK: - Выделение области
 
-final class OverlayWindow: NSWindow {
+/// Панель, которая принимает мышь и клавиатуру, не активируя программу. Если активировать программу, пока её редактор
+/// открыт на другом рабочем столе, macOS переключится на тот стол, и выделять придётся не то, что было на экране.
+final class OverlayWindow: NSPanel {
+    init(screen: NSScreen) {
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        setFrame(screen.frame, display: false)
+        level = .screenSaver
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false          // у панелей по умолчанию true, а программа здесь как раз неактивна
+        becomesKeyOnlyIfNeeded = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
 }
+
+/// macOS не даёт фоновой программе менять курсор, а при выделении программа фоновая. Разрешение включается только
+/// недокументированным свойством, поэтому ищем функции по имени: если их не станет, вместо креста будет стрелка.
+let allowBackgroundCursor: Void = {
+    typealias MainConnection = @convention(c) () -> Int32
+    typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    let all = UnsafeMutableRawPointer(bitPattern: -2)   // RTLD_DEFAULT
+    guard let a = dlsym(all, "CGSMainConnectionID"), let b = dlsym(all, "CGSSetConnectionProperty") else { return }
+    let cid = unsafeBitCast(a, to: MainConnection.self)()
+    _ = unsafeBitCast(b, to: SetProperty.self)(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+}()
 
 final class SelectionView: NSView {
     let image: NSImage
@@ -1540,6 +1899,14 @@ final class SelectionView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    // Программа при выделении неактивна, поэтому курсор ставим и сами
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .cursorUpdate], owner: self))
+    }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
+    override func mouseMoved(with event: NSEvent) { NSCursor.crosshair.set() }
 
     private var selection: CGRect? {
         guard let a = start, let b = end else { return nil }
@@ -1706,6 +2073,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let redo = NSMenuItem(title: "Повторить", action: #selector(EditorController.redoAnnotation(_:)), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
+        editMenu.addItem(NSMenuItem(title: "Обрезать", action: #selector(EditorController.cropImage(_:)), keyEquivalent: "k"))
+        let recognize = NSMenuItem(title: "Распознать текст", action: #selector(EditorController.recognizeImageText(_:)), keyEquivalent: "t")
+        recognize.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(recognize)
         editMenu.addItem(NSMenuItem(title: "Перевести текст", action: #selector(EditorController.translateImage(_:)), keyEquivalent: "t"))
         editMenu.addItem(.separator())
         editMenu.addItem(NSMenuItem(title: "Вырезать", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
@@ -1749,7 +2120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showPermissionAlert(details: String?) {
-        NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "Нет доступа к записи экрана"
         a.informativeText = """
@@ -1759,34 +2129,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         """ + (details.map { "\n\nОшибка: \($0)" } ?? "")
         a.addButton(withTitle: "Открыть настройки")
         a.addButton(withTitle: "Позже")
+        a.layout()
+        leaveDock()
+        defer { returnToDock() }
+        a.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]   // сообщение — на том столе, где нажали хоткей
+        a.window.center()
+        a.window.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
         if a.runModal() == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
     }
 
+    /// Программа со значком в Dock не может показать окно поверх чужой полноэкранной программы и тянет на стол со своим окном,
+    /// поэтому на время выделения она становится фоновой. Возвращает .regular показ редактора или отмена.
+    private func leaveDock() { if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) } }
+    private func returnToDock() { if !editors.isEmpty { NSApp.setActivationPolicy(.regular) } }
+
     private func showOverlay(_ shot: CGImage, screen: NSScreen) {
+        let wasActive = NSApp.isActive
+        leaveDock()
         let size = screen.frame.size
         let pixelScale = CGFloat(shot.width) / size.width
-        let w = OverlayWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        w.setFrame(screen.frame, display: false)
-        w.level = .screenSaver
-        w.isReleasedWhenClosed = false
-        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let w = OverlayWindow(screen: screen)
         let view = SelectionView(frame: NSRect(origin: .zero, size: size),
                                  image: NSImage(cgImage: shot, size: size), pixelScale: pixelScale)
         view.onFinish = { [weak self] rect in
             self?.overlay?.orderOut(nil)
             self?.overlay = nil
-            guard let rect else { return }
+            guard let rect else {
+                self?.returnToDock()
+                if wasActive { NSApp.activate(ignoringOtherApps: true) }   // снимали из самого редактора — вернуться в него
+                return
+            }
             let px = CGRect(x: rect.minX * pixelScale, y: rect.minY * pixelScale,
                             width: rect.width * pixelScale, height: rect.height * pixelScale).integral
             if let cropped = shot.cropping(to: px) { self?.openEditor(cropped, scale: pixelScale, screen: screen) }
+            else { self?.returnToDock() }
         }
         w.contentView = view
         overlay = w
-        NSApp.activate(ignoringOtherApps: true)
-        w.makeKeyAndOrderFront(nil)
+        _ = allowBackgroundCursor
+        w.orderFrontRegardless()
+        w.makeKey()
         w.makeFirstResponder(view)
         NSCursor.crosshair.set()
     }
@@ -1800,7 +2186,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openEditor(_ image: CGImage, scale: CGFloat, screen: NSScreen) {
-        NSApp.setActivationPolicy(.regular)
         let ed = EditorController(cgImage: image, scale: scale, screen: screen)
         ed.onClose = { [weak self, weak ed] in
             guard let self else { return }
@@ -1855,7 +2240,9 @@ func uiSnapshot(_ out: String, dark: Bool) {
                        locations: nil)!
     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: w, y: h), options: [])
     let ed = EditorController(cgImage: ctx.makeImage()!, scale: 2, screen: NSScreen.main!)
-    let view = ed.window.contentView!
+    var view = ed.window.contentView!
+    let panel = TextResultController("Обновление меняет способ хранения файлов на этом компьютере. Документы останутся на месте.\n\nИмя\tРазмер\nОтчёт за март\t12,5 МБ") {}
+    if ProcessInfo.processInfo.environment["DEMO"] == "text" { view = panel.view; ed.window.contentView = view }
     ed.window.appearance = NSApp.appearance
     view.layoutSubtreeIfNeeded()
     if ProcessInfo.processInfo.environment["DEMO"] != nil {
@@ -1866,6 +2253,7 @@ func uiSnapshot(_ out: String, dark: Bool) {
         c.addForTest(Annotation(kind: .arrowTapered, color: palette[0].color, width: 8,
                                 points: [CGPoint(x: 1100, y: 650), CGPoint(x: 700, y: 330)]))
         c.selectForTest(1)
+        if ProcessInfo.processInfo.environment["DEMO"] == "crop" { c.beginCrop(); c.cropForTest(CGRect(x: 120, y: 110, width: 900, height: 480)) }
     }
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
     view.cacheDisplay(in: view.bounds, to: rep)
@@ -2039,6 +2427,74 @@ func logicTest() {
     c.selectForTest(nil)
     let noSel = c.renderCGImage()!.dataProvider!.data! as Data
     check(withSel == noSel, "рамка выделения не попадает в сохранённую картинку")
+
+    // Обрезка: снимок 800×500 с красным квадратом (300…400, 200…300)
+    ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 300, y: 200, width: 100, height: 100))
+    let ce = EditorController(cgImage: ctx.makeImage()!, scale: 2, screen: NSScreen.main!)
+    ce.window.contentView!.layoutSubtreeIfNeeded()
+    let k = ce.canvas
+    func cev(_ type: NSEvent.EventType, _ p: CGPoint, _ clicks: Int = 1) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: k.convert(k.toView(p), to: nil), modifierFlags: [], timestamp: 0,
+                           windowNumber: ce.window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+    func cdrag(_ a: CGPoint, _ b: CGPoint) {
+        let events = [cev(.leftMouseDown, a), cev(.leftMouseDragged, CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)),
+                      cev(.leftMouseDragged, b), cev(.leftMouseUp, b)]
+        k.mouseDown(with: events[0]); k.mouseDragged(with: events[1]); k.mouseDragged(with: events[2]); k.mouseUp(with: events[3])
+    }
+    func key(_ code: Int) {
+        k.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: ce.window.windowNumber,
+                                         context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!)
+    }
+    func near(_ r: CGRect?, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> Bool {
+        guard let r else { return false }
+        return abs(r.minX - x) <= 1 && abs(r.minY - y) <= 1 && abs(r.width - w) <= 1 && abs(r.height - h) <= 1
+    }
+    k.addForTest(Annotation(kind: .line, color: blue, width: 4, points: [CGPoint(x: 300, y: 250), CGPoint(x: 500, y: 250)]))
+    k.addForTest(Annotation(kind: .rect, color: blue, width: 4, points: [CGPoint(x: 10, y: 10), CGPoint(x: 60, y: 60)]))
+    ce.cropImage(nil)
+    check(k.isCropping && k.cropRect == CGRect(x: 0, y: 0, width: 800, height: 500) && k.selectedForTest == nil, "обрезка начинается с рамки во весь снимок")
+    cdrag(CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 80))
+    check(near(k.cropRect, 100, 80, 700, 420), "угол рамки тянется")
+    cdrag(CGPoint(x: 800, y: 300), CGPoint(x: 600, y: 330))
+    check(near(k.cropRect, 100, 80, 500, 420), "край рамки двигается только по своей оси")
+    cdrag(CGPoint(x: 350, y: 300), CGPoint(x: 1350, y: 280))
+    check(near(k.cropRect, 300, 60, 500, 420), "рамка перетаскивается и не выходит за снимок")
+    cdrag(CGPoint(x: 300, y: 270), CGPoint(x: 5000, y: 270))
+    check(near(k.cropRect, 784, 60, 16, 420), "рамку нельзя схлопнуть или вывернуть")
+    cdrag(CGPoint(x: 200, y: 150), CGPoint(x: 600, y: 350))
+    check(near(k.cropRect, 200, 150, 400, 200), "за рамкой рисуется новая рамка")
+    cdrag(CGPoint(x: 50, y: 50), CGPoint(x: 51, y: 51))
+    check(near(k.cropRect, 200, 150, 400, 200), "случайный щелчок рамку не сбивает")
+    key(kVK_Escape)
+    check(!k.isCropping && k.cgImage.width == 800 && k.annotations.count == 2 && ce.window.title.hasSuffix("800×500"), "Esc отменяет обрезку")
+    ce.cropImage(nil); k.cropForTest(CGRect(x: 200, y: 150, width: 400, height: 200)); key(kVK_Return)
+    check(!k.isCropping && k.pixelSize == CGSize(width: 400, height: 200) && ce.window.title.hasSuffix("400×200"), "Enter обрезает снимок")
+    check(k.annotations.count == 1 && k.annotations[0].points == [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 100)],
+          "элементы остаются на своих местах, оставшиеся за рамкой убираются")
+    func isRed(_ x: Int, _ y: Int) -> Bool {
+        guard let cg = k.renderCGImage(), let px = NSBitmapImageRep(cgImage: cg).colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+        return px.redComponent > 0.9 && px.greenComponent < 0.3
+    }
+    check(isRed(110, 60) && isRed(190, 140) && !isRed(90, 60) && !isRed(210, 140), "в файл попадает нужный кусок снимка")
+    k.undo()
+    check(k.pixelSize == CGSize(width: 800, height: 500) && k.annotations.count == 2 && k.annotations[0].points[0] == CGPoint(x: 300, y: 250),
+          "обрезка отменяется одним шагом вместе с элементами")
+    k.redo()
+    check(k.pixelSize == CGSize(width: 400, height: 200) && k.annotations.count == 1, "обрезка повторяется")
+    k.undo(); ce.cropImage(nil); k.undo()
+    check(!k.isCropping && k.annotations.count == 2, "⌘Z при открытой рамке только закрывает её")
+    ce.cropImage(nil); ce.cropImage(nil); k.undo()
+    check(k.annotations.count == 1, "рамка во весь снимок не добавляет шаг отмены")
+    ce.cropImage(nil); k.cropForTest(CGRect(x: 0, y: 0, width: 300, height: 100))
+    check(k.renderCGImage()?.width == 300, "копирование и сохранение применяют рамку")
+    ce.cropImage(nil); k.cropForTest(CGRect(x: 0, y: 0, width: 200, height: 100)); k.tool = .arrow
+    check(!k.isCropping && k.pixelSize.width == 200, "выбор инструмента применяет рамку")
+
+    // Выделение области не должно активировать программу и должно показываться на любом рабочем столе
+    let o = OverlayWindow(screen: NSScreen.main!)
+    check(o.styleMask.contains(.nonactivatingPanel) && o.canBecomeKey && !o.hidesOnDeactivate, "выделение не активирует программу")
+    check(o.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary]), "выделение видно на всех рабочих столах")
 
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
